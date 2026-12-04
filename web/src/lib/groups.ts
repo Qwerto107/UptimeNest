@@ -18,16 +18,32 @@ export function groupStatus(monitors: MonitorView[]): MonitorStatus {
 }
 
 export function groupTree(groups: Group[], monitors: MonitorView[]): GroupBranch[] {
+  const childrenByParent = new Map<number, Group[]>()
+  for (const group of groups) {
+    const parentId = group.parentId || 0
+    const list = childrenByParent.get(parentId)
+    if (list) list.push(group)
+    else childrenByParent.set(parentId, [group])
+  }
+  const monitorsByGroup = new Map<number, MonitorView[]>()
+  for (const monitor of monitors) {
+    const list = monitorsByGroup.get(monitor.groupId)
+    if (list) list.push(monitor)
+    else monitorsByGroup.set(monitor.groupId, [monitor])
+  }
   const build = (parentId: number, visited: Set<number>): GroupBranch[] => {
-    return groups
-      .filter((group) => (group.parentId || 0) === parentId && !visited.has(group.id))
-      .map((group) => {
-        const next = new Set(visited).add(group.id)
-        const children = build(group.id, next)
-        const direct = monitors.filter((monitor) => monitor.groupId === group.id)
-        const descendants = [...direct, ...children.flatMap((child) => child.descendants)]
-        return { group, children, monitors: direct, descendants, status: groupStatus(descendants) }
-      })
+    const list = childrenByParent.get(parentId)
+    if (!list) return []
+    const branches: GroupBranch[] = []
+    for (const group of list) {
+      if (visited.has(group.id)) continue
+      const next = new Set(visited).add(group.id)
+      const children = build(group.id, next)
+      const direct = monitorsByGroup.get(group.id) || []
+      const descendants = children.length ? [...direct, ...children.flatMap((child) => child.descendants)] : direct
+      branches.push({ group, children, monitors: direct, descendants, status: groupStatus(descendants) })
+    }
+    return branches
   }
   return build(0, new Set())
 }

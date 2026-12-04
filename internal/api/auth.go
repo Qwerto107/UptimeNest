@@ -7,8 +7,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -106,7 +110,7 @@ func (a *Server) setup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 403, "初始化令牌不正确，请查看本次启动日志")
 		return
 	}
-	if !validPassword(w, body.Password) {
+	if !validNewPassword(w, body.Password) {
 		return
 	}
 	if !a.bcryptSlot(w) {
@@ -141,6 +145,14 @@ func (a *Server) setup(w http.ResponseWriter, r *http.Request) {
 func validPassword(w http.ResponseWriter, password string) bool {
 	if len(password) == 0 || len(password) > 72 {
 		writeError(w, 400, "密码不能为空，且 UTF-8 编码后不能超过 72 字节")
+		return false
+	}
+	return true
+}
+
+func validNewPassword(w http.ResponseWriter, password string) bool {
+	if utf8.RuneCountInString(password) < 8 || len(password) > 72 {
+		writeError(w, 400, "密码至少需要 8 位字符，且 UTF-8 编码后不能超过 72 字节")
 		return false
 	}
 	return true
@@ -187,8 +199,36 @@ func (a *Server) login(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
-func (a *Server) setCookie(w http.ResponseWriter, token string, maxAge int) {
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/api/admin", MaxAge: maxAge, HttpOnly: true, Secure: a.config.CookieSecure, SameSite: http.SameSiteStrictMode})
+func (a *Server) requestSecure(r *http.Request) bool {
+	if a.config.CookieSecure || r.TLS != nil {
+		return true
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return false
+	}
+	trusted, err := a.trustedProxies(r)
+	if err != nil || len(trusted) == 0 {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	peer = peer.WithZone("").Unmap()
+	for _, prefix := range trusted {
+		if prefix.Contains(peer) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Server) setCookie(w http.ResponseWriter, r *http.Request, token string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/api/admin", MaxAge: maxAge, HttpOnly: true, Secure: a.requestSecure(r), SameSite: http.SameSiteStrictMode})
 }
 
 func (a *Server) issueSession(w http.ResponseWriter, r *http.Request) error {
@@ -198,7 +238,7 @@ func (a *Server) issueSession(w http.ResponseWriter, r *http.Request) error {
 	}
 	_, err = a.store.DB.ExecContext(r.Context(), a.store.Q("INSERT INTO sessions(token,expires) VALUES(?,?)"), tokenHash(token), time.Now().Add(sessionAge).UnixMilli())
 	if err == nil {
-		a.setCookie(w, token, int(sessionAge.Seconds()))
+		a.setCookie(w, r, token, int(sessionAge.Seconds()))
 	}
 	return err
 }
@@ -211,7 +251,7 @@ func (a *Server) logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	a.setCookie(w, "", -1)
+	a.setCookie(w, r, "", -1)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -227,7 +267,7 @@ func (a *Server) password(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) {
 		return
 	}
-	if !validPassword(w, body.Password) {
+	if !validNewPassword(w, body.Password) {
 		return
 	}
 	var hash string
@@ -283,6 +323,6 @@ func (a *Server) password(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	a.setCookie(w, token, int(sessionAge.Seconds()))
+	a.setCookie(w, r, token, int(sessionAge.Seconds()))
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }

@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -24,6 +25,19 @@ import (
 	"github.com/Qwerto107/UptimeNest/internal/webui"
 )
 
+type cachedBootstrap struct {
+	ready   bool
+	version uint64
+	body    []byte
+	etag    string
+}
+
+type cachedTrustedProxies struct {
+	ready    bool
+	version  uint64
+	prefixes []netip.Prefix
+}
+
 type Server struct {
 	store          *store.Store
 	engine         *monitor.Engine
@@ -34,6 +48,11 @@ type Server struct {
 	publicRequests *ipLimits
 	bcryptSlots    chan struct{}
 	publicCache    *panelCache
+	bootstrapMu    sync.RWMutex
+	bootstrapCache cachedBootstrap
+	proxyMu        sync.RWMutex
+	proxyCache     cachedTrustedProxies
+	staticETags    sync.Map
 }
 
 func New(s *store.Store, engine *monitor.Engine, cfg config.Config) http.Handler {
@@ -97,7 +116,7 @@ func New(s *store.Store, engine *monitor.Engine, cfg config.Config) http.Handler
 		}
 		a.static(w, r)
 	})
-	return a.middleware(mux)
+	return a.middleware(gzipMiddleware(mux))
 }
 
 // middleware 禁止跨源写入，限制请求体并统一安全响应头。
@@ -111,8 +130,18 @@ func (a *Server) middleware(next http.Handler) http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" && site != "same-origin" && site != "none" {
+				writeError(w, 403, "不允许跨站提交")
+				return
+			}
 			if origin := r.Header.Get("Origin"); origin != "" {
 				u, err := url.Parse(origin)
+				if err != nil || u.Host != r.Host || (u.Scheme != "http" && u.Scheme != "https") {
+					writeError(w, 403, "不允许跨站提交")
+					return
+				}
+			} else if referer := r.Header.Get("Referer"); referer != "" {
+				u, err := url.Parse(referer)
 				if err != nil || u.Host != r.Host || (u.Scheme != "http" && u.Scheme != "https") {
 					writeError(w, 403, "不允许跨站提交")
 					return
@@ -136,6 +165,7 @@ func (a *Server) middleware(next http.Handler) http.Handler {
 
 func (a *Server) static(w http.ResponseWriter, r *http.Request) {
 	files := webui.Files()
+	embedded := a.config.WebDir == "" && files != nil
 	if a.config.WebDir != "" {
 		files = os.DirFS(a.config.WebDir)
 	} else if files == nil {
@@ -173,13 +203,29 @@ func (a *Server) static(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
-		etag, err = contentETag(content)
-		if err == nil {
-			_, err = content.Seek(0, io.SeekStart)
-		}
-		if err != nil {
-			http.Error(w, "静态资源暂不可用", 503)
-			return
+		if embedded {
+			if cached, ok := a.staticETags.Load(name); ok {
+				etag = cached.(string)
+			} else {
+				etag, err = contentETag(content)
+				if err == nil {
+					_, err = content.Seek(0, io.SeekStart)
+				}
+				if err != nil {
+					http.Error(w, "静态资源暂不可用", 503)
+					return
+				}
+				a.staticETags.Store(name, etag)
+			}
+		} else {
+			etag, err = contentETag(content)
+			if err == nil {
+				_, err = content.Seek(0, io.SeekStart)
+			}
+			if err != nil {
+				http.Error(w, "静态资源暂不可用", 503)
+				return
+			}
 		}
 	}
 	// 保留流式传输，避免缓存头改动导致大文件整份读入内存。

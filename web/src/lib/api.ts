@@ -18,6 +18,8 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   const conditional = revalidate && path.startsWith('/public/') && (!init.method || init.method === 'GET')
   const cached = conditional ? publicResponses.get(path) : undefined
   const headers = new Headers(init.headers)
+  const method = (init.method || 'GET').toUpperCase()
+  if (method !== 'GET' && method !== 'HEAD') headers.set('X-Requested-With', 'fetch')
   if (init.body) headers.set('Content-Type', 'application/json')
   if (cached) headers.set('If-None-Match', cached.etag)
   let response: Response

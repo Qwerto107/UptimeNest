@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -139,6 +140,10 @@ func (a *Server) mergeMonitorSecrets(w http.ResponseWriter, r *http.Request, m *
 		if old.Type != m.Type || *value != "" {
 			continue
 		}
+		// 目标来源变更时不继承原敏感凭据，防止修改目标地址后将旧密钥/Headers 外带到新服务器。
+		if !sameMonitorSecretScope(old, *m, field) {
+			continue
+		}
 		// 切换认证方式时不继承旧方式的密码或私钥。
 		if strings.HasPrefix(field, "http.auth.") && (old.HTTP == nil || m.HTTP.Auth.Type != old.HTTP.Auth.Type) {
 			continue
@@ -151,4 +156,43 @@ func (a *Server) mergeMonitorSecrets(w http.ResponseWriter, r *http.Request, m *
 		return &old, true
 	}
 	return nil, true
+}
+
+func sameOriginURL(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Scheme == "" || ub.Scheme == "" {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https", "wss":
+			return "443"
+		case "http", "ws":
+			return "80"
+		default:
+			return ""
+		}
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Hostname(), ub.Hostname()) && port(ua) == port(ub)
+}
+
+func sameMonitorSecretScope(old, next model.Monitor, field string) bool {
+	if field == "http.auth.clientSecret" {
+		if old.HTTP == nil || next.HTTP == nil {
+			return false
+		}
+		return sameOriginURL(old.HTTP.Auth.TokenURL, next.HTTP.Auth.TokenURL)
+	}
+	switch next.Type {
+	case "http", "websocket":
+		return sameOriginURL(old.Target, next.Target)
+	case "grpc":
+		return strings.EqualFold(strings.TrimSpace(old.Target), strings.TrimSpace(next.Target)) && old.Port == next.Port
+	default:
+		return strings.TrimSpace(old.Target) == strings.TrimSpace(next.Target)
+	}
 }

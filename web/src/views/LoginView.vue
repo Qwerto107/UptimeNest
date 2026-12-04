@@ -36,6 +36,8 @@ async function submit() {
       ? { password: password.value }
       : { password: password.value, token: setupToken.value.trim() }
     await send(path, 'POST', body)
+    password.value = ''
+    confirmation.value = ''
     setupToken.value = ''
     await loadBootstrap(0)
     await router.replace('/admin')

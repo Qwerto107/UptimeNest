@@ -16,6 +16,16 @@ import (
 
 // bootstrap 只返回访客路由与展示所需配置，不暴露 UA、账户或数据库信息。
 func (a *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
+	version := a.store.PublicVersion()
+	a.bootstrapMu.RLock()
+	if a.bootstrapCache.ready && a.bootstrapCache.version == version {
+		body, etag := a.bootstrapCache.body, a.bootstrapCache.etag
+		a.bootstrapMu.RUnlock()
+		writePublicResponseWithETag(w, r, body, etag)
+		return
+	}
+	a.bootstrapMu.RUnlock()
+
 	v, err := a.store.Settings(r.Context())
 	if err != nil {
 		fail(w, err)
@@ -38,7 +48,22 @@ func (a *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 			defaultSlug = p.Slug
 		}
 	}
-	writePublicJSON(w, r, map[string]any{"siteName": v.SiteName, "timezone": v.Timezone, "language": v.Language, "entryPage": v.EntryPage, "statusPageView": v.StatusPageView, "showGitHub": v.ShowGitHub, "defaultPanel": defaultSlug, "panels": items, "tlsLatencyWarningMs": v.TLSLatencyWarningMS, "certExpiryWarningDays": v.CertExpiryWarningDays})
+	payload, err := json.Marshal(map[string]any{"siteName": v.SiteName, "timezone": v.Timezone, "language": v.Language, "entryPage": v.EntryPage, "statusPageView": v.StatusPageView, "showGitHub": v.ShowGitHub, "defaultPanel": defaultSlug, "panels": items, "tlsLatencyWarningMs": v.TLSLatencyWarningMS, "certExpiryWarningDays": v.CertExpiryWarningDays})
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	body := append(payload, '\n')
+	etag := responseETag(body)
+	// 仅在版本未变化时写入缓存，避免将旧快照覆盖到新版本上。
+	if a.store.PublicVersion() == version {
+		a.bootstrapMu.Lock()
+		if !a.bootstrapCache.ready || a.bootstrapCache.version != version {
+			a.bootstrapCache = cachedBootstrap{ready: true, version: version, body: body, etag: etag}
+		}
+		a.bootstrapMu.Unlock()
+	}
+	writePublicResponseWithETag(w, r, body, etag)
 }
 
 // publicHeartbeatPoint 保留曲线所需的轻量数据，仅为可识别的故障补充脱敏分类。
@@ -122,7 +147,11 @@ func (a *Server) publicPanel(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		data, err := json.Marshal(value)
-		return &cachedPanel{body: append(data, '\n'), value: value}, err
+		if err != nil {
+			return nil, err
+		}
+		body := append(data, '\n')
+		return &cachedPanel{body: body, etag: responseETag(body), value: value}, nil
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, 404, "状态面板不存在")
@@ -138,12 +167,12 @@ func (a *Server) publicPanel(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	body, err := panel.response(count, key.count)
+	body, etag, err := panel.response(count, key.count)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writePublicResponse(w, r, body)
+	writePublicResponseWithETag(w, r, body, etag)
 }
 
 type publicPanelInfo struct {
@@ -162,12 +191,13 @@ type publicPanelResponse struct {
 
 type cachedPanel struct {
 	body  []byte
+	etag  string
 	value *publicPanelResponse
 }
 
-func (p *cachedPanel) response(count, bucket int) ([]byte, error) {
+func (p *cachedPanel) response(count, bucket int) ([]byte, string, error) {
 	if count == bucket {
-		return p.body, nil
+		return p.body, p.etag, nil
 	}
 	// 复制切片头后裁剪，不修改共享缓存；任意条数只增加序列化成本。
 	value := *p.value
@@ -178,8 +208,12 @@ func (p *cachedPanel) response(count, bucket int) ([]byte, error) {
 			value.Monitors[i].Summary.Heartbeats = points[len(points)-count:]
 		}
 	}
-	body, err := json.Marshal(value)
-	return append(body, '\n'), err
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, "", err
+	}
+	body := append(data, '\n')
+	return body, responseETag(body), nil
 }
 
 func (a *Server) publicPanelData(ctx context.Context, slug string, count int) (*publicPanelResponse, error) {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
+	"github.com/Qwerto107/UptimeNest/internal/netguard"
 	"github.com/gorilla/websocket"
 )
 
@@ -49,7 +50,7 @@ func probeWebSocket(ctx context.Context, m model.Monitor, ua string, h *model.He
 	ctx = httptrace.WithClientTrace(ctx, trace)
 	probeCtx := ctx
 	target := &probeTransport{host: u.Hostname(), ip: v.ConnectIP}
-	netDialer := &net.Dialer{}
+	netDialer := netguard.NewDialer()
 	var stopCancel func() bool
 	defer func() {
 		if stopCancel != nil {
@@ -82,7 +83,7 @@ func probeWebSocket(ctx context.Context, m model.Monitor, ua string, h *model.He
 		if resp != nil {
 			return fmt.Errorf("WebSocket 握手失败（HTTP %d）", resp.StatusCode)
 		}
-		return fmt.Errorf("WebSocket 连接失败：%w", err)
+		return fmt.Errorf("WebSocket 连接失败：%w", netguard.SanitizeURLError(err))
 	}
 	defer conn.Close()
 	deadline, _ := ctx.Deadline()

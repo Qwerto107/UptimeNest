@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
+	"github.com/Qwerto107/UptimeNest/internal/netguard"
 )
 
 // Probe 执行单次检测；反转只改变可用性判断，不修改测量信息。
@@ -28,7 +29,7 @@ func Probe(ctx context.Context, m model.Monitor, ua string) model.Heartbeat {
 		err = probeGRPC(ctx, m, ua, &h)
 	case "tcp":
 		var conn net.Conn
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(m.Target, strconv.Itoa(m.Port)))
+		conn, err = netguard.NewDialer().DialContext(ctx, "tcp", net.JoinHostPort(m.Target, strconv.Itoa(m.Port)))
 		if err == nil {
 			conn.Close()
 			h.Message = "TCP 端口连接成功"
@@ -107,8 +108,9 @@ func resetTLS(h *model.Heartbeat) {
 func probeDNS(ctx context.Context, m model.Monitor, h *model.Heartbeat) error {
 	resolver := &net.Resolver{PreferGo: true}
 	if m.DNSServer != "" {
+		dialer := netguard.NewDialer()
 		resolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, m.DNSServer)
+			return dialer.DialContext(ctx, network, m.DNSServer)
 		}
 	}
 	results := []string{}

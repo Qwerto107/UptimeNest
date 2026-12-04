@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { useDevicePixelRatio, useDocumentVisibility, useEventListener, useIntersectionObserver, usePreferredReducedMotion, useResizeObserver } from '@vueuse/core'
+import { useDevicePixelRatio, useDocumentVisibility, useIntersectionObserver, usePreferredReducedMotion, useResizeObserver } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import type { HeartbeatPoint } from '@/types'
 import { dark } from '@/composables/useApp'
@@ -68,7 +68,6 @@ function measure() {
 
 function align() { scheduleHeartbeatLayout(measure) }
 useResizeObserver(strip, align)
-useEventListener(window, 'resize', align)
 watch([pixelRatio, dark], align, { flush: 'post' })
 useIntersectionObserver(strip, ([entry]) => { inView.value = !!entry?.isIntersecting })
 
@@ -179,10 +178,16 @@ const tooltipStyle = computed(() => {
   else if (index >= count - 12) { x += bar / 2; shift = '-100%' }
   return { left: `${left + x / ratio}px`, '--tooltip-x': shift }
 })
-useEventListener(document, 'pointerdown', (event) => {
+function dismissOutside(event: PointerEvent) {
   if (!strip.value?.contains(event.target as Node)) activeIndex.value = undefined
+}
+// 仅在提示浮层打开时监听外部点击，避免页面上数十个心跳条重复绑定全局事件。
+watch(() => activeIndex.value !== undefined, (open) => {
+  if (open) document.addEventListener('pointerdown', dismissOutside)
+  else document.removeEventListener('pointerdown', dismissOutside)
 })
 onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', dismissOutside)
   cancelHeartbeatLayout(measure)
   cancelAnimationFrame(revealFrame)
 })

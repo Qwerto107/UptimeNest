@@ -23,7 +23,7 @@ services:
     sysctls:
       net.ipv4.ping_group_range: "65532 65532"
     tmpfs:
-      - /tmp:size=1g,mode=1777
+      - /tmp:size=64m,mode=1777,noexec,nosuid,nodev
     healthcheck:
       test: ["CMD", "/app/uptimenest", "healthcheck"]
       interval: 30s

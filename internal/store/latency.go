@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sort"
 	"time"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
@@ -28,6 +27,7 @@ func (s *Store) LatencyHistory(ctx context.Context, id, start, end, availableSta
 	}
 	defer rows.Close()
 	var sum float64
+	var maximum float64
 	for rows.Next() {
 		var at int64
 		var status string
@@ -53,10 +53,13 @@ func (s *Store) LatencyHistory(ctx context.Context, id, start, end, availableSta
 		bucket.Successes++
 		sums[index] += latency
 		sum += latency
+		if len(values) == 0 || latency > maximum {
+			maximum = latency
+		}
 		values = append(values, latency)
 		if bucket.Minimum == nil {
-			minimum, maximum := latency, latency
-			bucket.Minimum, bucket.Maximum = &minimum, &maximum
+			minimum, bucketMax := latency, latency
+			bucket.Minimum, bucket.Maximum = &minimum, &bucketMax
 		} else {
 			*bucket.Minimum = min(*bucket.Minimum, latency)
 			*bucket.Maximum = max(*bucket.Maximum, latency)
@@ -65,7 +68,7 @@ func (s *Store) LatencyHistory(ctx context.Context, id, start, end, availableSta
 	if err := rows.Err(); err != nil {
 		return result, err
 	}
-	// 先归还读连接，再排序计算原始分布的 P95；不使用时间段平均值估算。
+	// 先归还读连接，再以线性期望时间的快速选择计算原始分布的精确 P95；不使用时间段平均值估算。
 	if err := rows.Close(); err != nil {
 		return result, err
 	}
@@ -80,12 +83,51 @@ func (s *Store) LatencyHistory(ctx context.Context, id, start, end, availableSta
 		result.Buckets = append(result.Buckets, bucket)
 	}
 	if len(values) > 0 {
-		sort.Float64s(values)
+		p95Index := int(math.Ceil(float64(len(values))*0.95)) - 1
 		result.Statistics = &model.LatencyStatistics{
 			Average: sum / float64(len(values)),
-			P95:     values[int(math.Ceil(float64(len(values))*0.95))-1],
-			Maximum: values[len(values)-1],
+			P95:     quickSelectFloat64(values, p95Index),
+			Maximum: maximum,
 		}
 	}
 	return result, nil
+}
+
+// quickSelectFloat64 使用三数取中与三路划分在 O(n) 期望时间内求第 k 小元素，避免全量排序及重复值退化。
+func quickSelectFloat64(values []float64, k int) float64 {
+	left, right := 0, len(values)-1
+	for left < right {
+		mid := left + (right-left)/2
+		if values[mid] < values[left] {
+			values[left], values[mid] = values[mid], values[left]
+		}
+		if values[right] < values[left] {
+			values[left], values[right] = values[right], values[left]
+		}
+		if values[right] < values[mid] {
+			values[mid], values[right] = values[right], values[mid]
+		}
+		pivot := values[mid]
+		lt, i, gt := left, left, right
+		for i <= gt {
+			if values[i] < pivot {
+				values[lt], values[i] = values[i], values[lt]
+				lt++
+				i++
+			} else if values[i] > pivot {
+				values[i], values[gt] = values[gt], values[i]
+				gt--
+			} else {
+				i++
+			}
+		}
+		if k < lt {
+			right = lt - 1
+		} else if k > gt {
+			left = gt + 1
+		} else {
+			return pivot
+		}
+	}
+	return values[left]
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { clearSessionCache } from '@/router'
 import { useI18n } from 'vue-i18n'
 import { useEventListener, useMediaQuery } from '@vueuse/core'
 import { version } from '../../package.json'
@@ -44,6 +45,7 @@ onMounted(() => {
 async function logout() {
   await run(async () => {
     await send('/admin/session', 'DELETE')
+    clearSessionCache()
     await router.replace('/admin/login')
   })
 }
@@ -61,8 +63,9 @@ async function logout() {
       <div class="header-spacer" />
       <Button as-child variant="ghost" class="public-link">
         <RouterLink
-          :to="bootstrap?.defaultPanel ? `/status/${bootstrap.defaultPanel}` : '/'"
+          :to="bootstrap?.defaultPanel ? `/status/${encodeURIComponent(bootstrap.defaultPanel)}` : '/'"
           target="_blank"
+          rel="noopener noreferrer"
           :aria-label="t('nav.public')"
         >
           <span>{{ t('nav.public') }}</span>

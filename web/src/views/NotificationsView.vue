@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { TabsRoot, TabsList, TabsTrigger, TabsContent } from 'reka-ui'
 import { Plus, Bell, Pencil, Trash2, Send, RefreshCw } from 'lucide-vue-next'
@@ -23,12 +23,16 @@ const selected = ref<NotificationChannel | null>(null)
 const tab = ref('channels')
 const older = ref<NotificationRecord[]>([])
 const noMore = ref(false)
+let cachedTemplates: NotificationTemplates | null = null
+let loadMoreController: AbortController | null = null
 const { data, loading, error, refresh } = useResource(async signal => {
+  // 默认通知模板为静态配置，仅首次加载，不随 15 秒轮询重复拉取。
   const [channels, templates, records] = await Promise.all([
     request<NotificationChannel[]>('/admin/notification-channels', { signal }),
-    request<NotificationTemplates>('/admin/notifications/templates', { signal }),
+    cachedTemplates ? Promise.resolve(cachedTemplates) : request<NotificationTemplates>('/admin/notifications/templates', { signal }),
     request<NotificationRecord[]>('/admin/notifications/records', { signal }),
   ])
+  cachedTemplates = templates
   return { channels, templates, records }
 }, 15000)
 function edit(channel: NotificationChannel | null) { selected.value = channel; editorOpen.value = true }
@@ -40,15 +44,19 @@ async function remove() {
   await run(async () => { await send(`/admin/notification-channels/${selected.value!.id}`, 'DELETE'); deleteOpen.value = false; notify(t('common.deleted')); await refresh() })
 }
 async function loadMore() {
-  const records = [...(data.value?.records || []), ...older.value]
+  const records = visibleRecords.value
   const before = records.at(-1)?.id
   if (!before) return
-  await run(async () => { const next = await request<NotificationRecord[]>(`/admin/notifications/records?before=${before}`); older.value.push(...next); noMore.value = next.length < 50 })
+  loadMoreController?.abort()
+  const controller = new AbortController()
+  loadMoreController = controller
+  await run(async () => { const next = await request<NotificationRecord[]>(`/admin/notifications/records?before=${before}`, { signal: controller.signal }); older.value.push(...next); noMore.value = next.length < 50 })
 }
-function visibleRecords() {
+onBeforeUnmount(() => loadMoreController?.abort())
+const visibleRecords = computed(() => {
   const seen = new Set<number>()
   return [...(data.value?.records || []), ...older.value].filter(item => { if (seen.has(item.id)) return false; seen.add(item.id); return true })
-}
+})
 </script>
 <template>
   <div class="page-heading"><div><h1>{{ t('notification.title') }}</h1><p>{{ t('notification.subtitle') }}</p></div><Button :disabled="!data" @click="edit(null)"><Plus />{{ t('notification.add') }}</Button></div>
@@ -78,9 +86,9 @@ function visibleRecords() {
     </TabsContent>
     <TabsContent value="records">
       <p class="field-hint mb-4">{{ t('notification.recordsHint') }}</p>
-      <EmptyState v-if="!visibleRecords().length" :title="t('notification.noRecords')" :description="t('notification.noRecordsHint')"><template #icon><Send /></template></EmptyState>
+      <EmptyState v-if="!visibleRecords.length" :title="t('notification.noRecords')" :description="t('notification.noRecordsHint')"><template #icon><Send /></template></EmptyState>
       <div v-else class="notification-records">
-        <article v-for="item in visibleRecords()" :key="item.id" class="notification-record">
+        <article v-for="item in visibleRecords" :key="item.id" class="notification-record">
           <div><strong>{{ item.event.monitorName }}</strong><span class="field-hint">{{ item.channelName || `#${item.channelId}` }} · {{ t(`notification.events.${item.event.alertType}`) }}</span></div>
           <div><Badge class="justify-self-start" :class="{ 'text-destructive': item.status === 'failed' }">{{ t(`notification.states.${item.status}`) }}</Badge><span class="field-hint">{{ formatTime(item.event.time) }} · {{ t('notification.attempts', { count: item.attempts }) }}</span></div>
           <p v-if="item.error" class="notification-record-error">{{ translateApiError(item.error, locale) }}</p>

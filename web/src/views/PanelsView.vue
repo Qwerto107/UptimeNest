@@ -164,7 +164,7 @@ async function setDefault(panel: Panel) {
             size="icon"
             :aria-label="`${t('panel.preview')} ${panel.name}`"
           >
-            <RouterLink :to="`/status/${panel.slug}`" target="_blank"><ArrowUpRight /></RouterLink>
+            <RouterLink :to="`/status/${encodeURIComponent(panel.slug)}`" target="_blank" rel="noopener noreferrer"><ArrowUpRight /></RouterLink>
           </Button>
           <Button
             variant="ghost"

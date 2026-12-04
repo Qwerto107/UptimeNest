@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ArrowLeft, Pencil, Copy, Pause, Play, Trash2 } from 'lucide-vue-next'
@@ -34,20 +34,26 @@ const olderLogs = ref<MonitorLog[]>([])
 const hasMoreBeats = ref(true)
 const hasMoreLogs = ref(true)
 const { heartbeatCount, resizeHeartbeat } = useHeartbeatCount(60, () => void refresh())
+let cachedGroups: Group[] | null = null
+let cachedRetentionDays: number | null = null
+let loadMoreController: AbortController | null = null
 const { data, loading, error, refresh } = useResource(async (signal) => {
-  const [monitor, groups, beats, logs, settings] = await Promise.all([
+  // 分组与保留天数极少变化，仅首次加载获取，避免每 15 秒轮询重复请求静态配置。
+  const [monitor, beats, logs, groups, settings] = await Promise.all([
     request<MonitorView>(`/admin/monitors/${id}?heartbeatCount=${heartbeatCount.value}`, { signal }),
-    request<Group[]>('/admin/groups', { signal }),
     request<Heartbeat[]>(`/admin/monitors/${id}/heartbeats`, { signal }),
     request<MonitorLog[]>(`/admin/monitors/${id}/logs`, { signal }),
-    request<Settings>('/admin/settings', { signal }),
+    cachedGroups ? Promise.resolve(cachedGroups) : request<Group[]>('/admin/groups', { signal }),
+    cachedRetentionDays !== null ? Promise.resolve(null) : request<Settings>('/admin/settings', { signal }),
   ])
+  cachedGroups = groups
+  if (settings) cachedRetentionDays = settings.retentionDays
   return {
     monitor,
     groups,
     beats,
     logs,
-    retentionDays: settings.retentionDays,
+    retentionDays: cachedRetentionDays ?? 30,
   }
 }, 15000)
 const latencyRanges = ['1h', '3h', '6h', '12h', '24h', '3d', '1w'] as const
@@ -81,12 +87,16 @@ const canLoadMore = computed(() => {
   return hasMoreLogs.value && (data.value?.logs.length || 0) >= 100
 })
 async function loadMore() {
+  loadMoreController?.abort()
+  const controller = new AbortController()
+  loadMoreController = controller
   await run(async () => {
     if (tab.value === 'heartbeats') {
       const before = beats.value.at(-1)
       if (!before) return
       const items = await request<Heartbeat[]>(
         `/admin/monitors/${id}/heartbeats?before=${before.id}&beforeTime=${before.time}`,
+        { signal: controller.signal },
       )
       olderBeats.value.push(...items)
       hasMoreBeats.value = items.length === 100
@@ -95,12 +105,14 @@ async function loadMore() {
       if (!before) return
       const items = await request<MonitorLog[]>(
         `/admin/monitors/${id}/logs?before=${before.id}&beforeTime=${before.time}`,
+        { signal: controller.signal },
       )
       olderLogs.value.push(...items)
       hasMoreLogs.value = items.length === 100
     }
   })
 }
+onBeforeUnmount(() => loadMoreController?.abort())
 async function edit(duplicate = false) {
   await run(async () => {
     editorMonitor.value = await request<Monitor>(`/admin/monitors/${id}/config`)

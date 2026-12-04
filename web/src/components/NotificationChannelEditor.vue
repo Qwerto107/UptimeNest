@@ -47,7 +47,19 @@ const subjectIssue = computed(() => form.type === 'webhook' ? undefined : templa
 const bodyIssue = computed(() => templateIssue(activeTemplate.value.body, props.templates.variables, form.type === 'webhook'))
 const issueText = (issue: NonNullable<ReturnType<typeof templateIssue>>) => t(`notification.syntaxErrors.${issue.kind}`, { name: issue.name, example: variableExample })
 watch(open, value => {
-  if (!value) return
+  if (!value) {
+    // 关闭弹窗后立即清空内存中的密钥、令牌、密码与自定义请求头。
+    loadingForm = true
+    drafts.clear()
+    Object.assign(form, defaultChannel())
+    recipients.value = ''
+    headers.value = ''
+    clearSecrets.value = []
+    preview.value = undefined
+    testResult.value = undefined
+    loadingForm = false
+    return
+  }
   loadingForm = true
   drafts.clear()
   Object.assign(form, defaultChannel(), props.channel ? JSON.parse(JSON.stringify(props.channel)) : {})

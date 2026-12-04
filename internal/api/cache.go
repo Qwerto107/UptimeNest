@@ -26,7 +26,10 @@ func contentETag(reader io.Reader) (string, error) {
 }
 
 func writePublicResponse(w http.ResponseWriter, r *http.Request, body []byte) {
-	etag := responseETag(body)
+	writePublicResponseWithETag(w, r, body, responseETag(body))
+}
+
+func writePublicResponseWithETag(w http.ResponseWriter, r *http.Request, body []byte, etag string) {
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "public, max-age=0, must-revalidate")
 	for _, candidate := range strings.Split(r.Header.Get("If-None-Match"), ",") {

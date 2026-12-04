@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, useId } from 'vue'
-import { useEventListener, useMediaQuery } from '@vueuse/core'
+import { useMediaQuery } from '@vueuse/core'
 import { VueDraggable } from 'vue-draggable-plus'
 import type { DraggableEvent } from 'vue-draggable-plus'
 import { useI18n } from 'vue-i18n'
@@ -62,15 +62,17 @@ function stopScrolling() {
   if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame)
   scrollFrame = undefined
   scrollParent = null
+  window.removeEventListener('pointermove', trackPointer, { capture: true })
+  window.removeEventListener('touchmove', trackPointer, { capture: true })
 }
 function startScrolling(event: DraggableEvent) {
   stopScrolling()
   scrollParent = event.from.closest<HTMLElement>('.editor-form')
   lastScrollAt = performance.now()
+  window.addEventListener('pointermove', trackPointer, { capture: true, passive: true })
+  window.addEventListener('touchmove', trackPointer, { capture: true, passive: true })
   scrollFrame = requestAnimationFrame(scrollDuringDrag)
 }
-useEventListener(window, 'pointermove', trackPointer, { capture: true, passive: true })
-useEventListener(window, 'touchmove', trackPointer, { capture: true, passive: true })
 onBeforeUnmount(stopScrolling)
 
 function addGroup() {
@@ -86,8 +88,9 @@ function shift<T>(items: T[], index: number, offset: number) {
   const [item] = items.splice(index, 1)
   if (item !== undefined) items.splice(target, 0, item)
 }
+const monitorNameMap = computed(() => new Map(props.monitors.map((monitor) => [monitor.id, monitor.name])))
 function monitorName(id: number) {
-  return props.monitors.find((monitor) => monitor.id === id)?.name || String(id)
+  return monitorNameMap.value.get(id) || String(id)
 }
 function addMonitor(group: PanelGroup, id: number) {
   if (id && !assigned.value.has(id)) group.monitorIds.push(id)

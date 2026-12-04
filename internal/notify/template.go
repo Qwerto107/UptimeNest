@@ -138,14 +138,18 @@ func RenderJSON(text string, values map[string]string) ([]byte, error) {
 	if err := json.Unmarshal([]byte(text), &value); err != nil {
 		return nil, fmt.Errorf("Webhook 模板必须是有效 JSON，变量放在字符串值中")
 	}
-	var walk func(any) (any, error)
-	walk = func(v any) (any, error) {
+	const maxJSONDepth = 32
+	var walk func(any, int) (any, error)
+	walk = func(v any, depth int) (any, error) {
+		if depth > maxJSONDepth {
+			return nil, fmt.Errorf("Webhook 模板 JSON 嵌套层数过多")
+		}
 		switch item := v.(type) {
 		case string:
 			return Render(item, values)
 		case []any:
 			for i := range item {
-				next, err := walk(item[i])
+				next, err := walk(item[i], depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -156,7 +160,7 @@ func RenderJSON(text string, values map[string]string) ([]byte, error) {
 				if strings.Contains(key, "{{") {
 					return nil, fmt.Errorf("Webhook 变量只能用于 JSON 字符串值")
 				}
-				next, err := walk(item[key])
+				next, err := walk(item[key], depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -165,7 +169,7 @@ func RenderJSON(text string, values map[string]string) ([]byte, error) {
 		}
 		return v, nil
 	}
-	next, err := walk(value)
+	next, err := walk(value, 0)
 	if err != nil {
 		return nil, err
 	}

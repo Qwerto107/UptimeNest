@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
+	"github.com/Qwerto107/UptimeNest/internal/netguard"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -157,8 +158,12 @@ func probeGRPC(ctx context.Context, m model.Monitor, ua string, h *model.Heartbe
 	if ua == "" {
 		ua = model.DefaultUserAgent
 	}
+	dialer := netguard.NewDialer()
 	// 固定使用目标主机和端口，禁止解析器服务配置改变检测地址、重试或健康检查行为。
 	conn, err := grpc.NewClient("passthrough:///"+net.JoinHostPort(m.Target, strconv.Itoa(m.Port)),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp", addr)
+		}),
 		grpc.WithTransportCredentials(transport), grpc.WithNoProxy(), grpc.WithDisableServiceConfig(),
 		grpc.WithDisableRetry(), grpc.WithUserAgent(ua), grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<10)))
 	if err != nil {

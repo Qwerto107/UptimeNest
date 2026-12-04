@@ -89,12 +89,34 @@ func (l *ipLimits) reset(key string) {
 	}
 }
 
-func (a *Server) limitKey(r *http.Request) (string, error) {
+func (a *Server) trustedProxies(r *http.Request) ([]netip.Prefix, error) {
+	version := a.store.PublicVersion()
+	a.proxyMu.RLock()
+	if a.proxyCache.ready && a.proxyCache.version == version {
+		prefixes := a.proxyCache.prefixes
+		a.proxyMu.RUnlock()
+		return prefixes, nil
+	}
+	a.proxyMu.RUnlock()
+
 	settings, err := a.store.Settings(r.Context())
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	trusted, err := trustedProxyPrefixes(settings.TrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+	if a.store.PublicVersion() == version {
+		a.proxyMu.Lock()
+		a.proxyCache = cachedTrustedProxies{ready: true, version: version, prefixes: trusted}
+		a.proxyMu.Unlock()
+	}
+	return trusted, nil
+}
+
+func (a *Server) limitKey(r *http.Request) (string, error) {
+	trusted, err := a.trustedProxies(r)
 	if err != nil {
 		return "", err
 	}

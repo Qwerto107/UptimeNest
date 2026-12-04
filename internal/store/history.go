@@ -292,6 +292,7 @@ func (s *Store) LogsPage(ctx context.Context, id int64, cursor HistoryCursor, li
 }
 
 // ClearHistory 的表名仅由内部白名单确定，监控配置始终保留。
+// 分批删除并在批次间短暂让出写锁，避免大表清理长时间阻塞心跳写入或管理操作。
 func (s *Store) ClearHistory(ctx context.Context, id int64, kind string) (int64, error) {
 	table := "heartbeats"
 	if kind == "logs" {
@@ -300,10 +301,21 @@ func (s *Store) ClearHistory(ctx context.Context, id int64, kind string) (int64,
 	if _, err := s.Monitor(ctx, id); err != nil {
 		return 0, err
 	}
-	result, err := s.DB.ExecContext(ctx, s.Q("DELETE FROM "+table+" WHERE monitor_id=?"), id)
-	s.publicVersion.Add(1)
-	if err != nil {
-		return 0, err
+	defer s.publicVersion.Add(1)
+	var total int64
+	for {
+		n, err := s.purgeMonitorHistoryBatch(ctx, table, id)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < 500 {
+			return total, nil
+		}
+		select {
+		case <-ctx.Done():
+			return total, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
 	}
-	return result.RowsAffected()
 }

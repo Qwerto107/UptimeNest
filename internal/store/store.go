@@ -83,6 +83,8 @@ func Open(ctx context.Context, dialect, dsn string, keyFiles ...string) (*Store,
 		db.SetMaxOpenConns(1)
 	} else {
 		db.SetMaxOpenConns(12)
+		db.SetMaxIdleConns(6)
+		db.SetConnMaxLifetime(30 * time.Minute)
 	}
 	s := &Store{DB: db, readDB: db, dialect: dialect, purgeWake: make(chan struct{}, 1)}
 	if err = db.PingContext(ctx); err == nil {
@@ -628,18 +630,8 @@ func (s *Store) SavePanel(ctx context.Context, p model.Panel) (model.Panel, erro
 	if err = normalizePanelGroups(&p); err != nil {
 		return p, err
 	}
-	for _, id := range p.MonitorIDs {
-		var found int64
-		q := "SELECT id FROM monitors WHERE id=? AND deleting=0"
-		if s.dialect == "postgres" {
-			q += " FOR SHARE"
-		}
-		if err = tx.QueryRowContext(ctx, s.Q(q), id).Scan(&found); errors.Is(err, sql.ErrNoRows) {
-			return p, ErrNotFound
-		}
-		if err != nil {
-			return p, err
-		}
+	if err = s.verifyMonitorsExist(ctx, tx, p.MonitorIDs); err != nil {
+		return p, err
 	}
 	var defaults int
 	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM panels WHERE is_default=1").Scan(&defaults); err != nil {
@@ -677,6 +669,61 @@ func (s *Store) SavePanel(ctx context.Context, p model.Panel) (model.Panel, erro
 		return p, err
 	}
 	return p, s.commitChange(tx)
+}
+
+// verifyMonitorsExist 分批校验监控是否存在且未待删除，避免大量监控时产生 N+1 查询。
+func (s *Store) verifyMonitorsExist(ctx context.Context, tx *sql.Tx, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	unique := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	const batchSize = 200
+	for start := 0; start < len(unique); start += batchSize {
+		end := min(start+batchSize, len(unique))
+		batch := unique[start:end]
+		args := make([]any, len(batch))
+		placeholders := make([]string, len(batch))
+		for i, id := range batch {
+			args[i] = id
+			placeholders[i] = "?"
+		}
+		q := "SELECT id FROM monitors WHERE id IN (" + strings.Join(placeholders, ",") + ") AND deleting=0"
+		if s.dialect == "postgres" {
+			q += " FOR SHARE"
+		}
+		rows, err := tx.QueryContext(ctx, s.Q(q), args...)
+		if err != nil {
+			return err
+		}
+		found := 0
+		for rows.Next() {
+			var id int64
+			if err = rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			found++
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err = rows.Close(); err != nil {
+			return err
+		}
+		if found != len(batch) {
+			return ErrNotFound
+		}
+	}
+	return nil
 }
 
 func (s *Store) DeletePanel(ctx context.Context, id int64) error {

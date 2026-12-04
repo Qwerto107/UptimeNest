@@ -6,6 +6,7 @@ import { CheckCircle2, AlertCircle, X } from 'lucide-vue-next'
 import { feedback, notify } from '@/composables/useFeedback'
 import { Button } from '@/components/ui/button'
 import { loadBootstrap, siteName } from '@/composables/useApp'
+import { clearSessionCache } from '@/router'
 const router = useRouter()
 const { t } = useI18n()
 watchEffect(() => {
@@ -13,6 +14,8 @@ watchEffect(() => {
 })
 onMounted(() => void loadBootstrap().catch((error) => notify(error.message, true)))
 function expired() {
+  clearSessionCache()
+  if (router.currentRoute.value.path === '/admin/login') return
   notify(t('auth.sessionExpired'), true)
   void router.replace('/admin/login')
 }

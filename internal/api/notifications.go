@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
@@ -108,7 +109,14 @@ func (a *Server) prepareNotificationChannel(w http.ResponseWriter, r *http.Reque
 		if c.CertificateTemplate == nil {
 			c.CertificateTemplate = old.CertificateTemplate
 		}
+		// 目标地址、主机或代理发生变更时禁止继承原敏感凭据，防止通过草稿测试或编辑外带密钥。
+		targetChanged := (c.Config.URL != "" && !sameOriginURL(old.Config.URL, c.Config.URL)) ||
+			(c.Config.Host != "" && !strings.EqualFold(strings.TrimSpace(old.Config.Host), strings.TrimSpace(c.Config.Host))) ||
+			(c.Config.ProxyURL != "" && strings.TrimSpace(old.Config.ProxyURL) != strings.TrimSpace(c.Config.ProxyURL))
 		for _, field := range notify.SecretFields {
+			if targetChanged {
+				continue
+			}
 			if !notify.SecretPresent(c.Config, field) && !slices.Contains(clear, field) {
 				notify.CopySecret(&c.Config, old.Config, field)
 			}

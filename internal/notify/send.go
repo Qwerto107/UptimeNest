@@ -21,12 +21,28 @@ import (
 	"time"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
+	"github.com/Qwerto107/UptimeNest/internal/netguard"
 )
 
 func signature(key, value string) string {
 	h := hmac.New(sha256.New, []byte(key))
 	h.Write([]byte(value))
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
+}
+
+var defaultNotifyClient = &http.Client{
+	Transport:     defaultNotifyTransport(),
+	Timeout:       15 * time.Second,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func defaultNotifyTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = netguard.NewDialer().DialContext
+	t.MaxIdleConns = 32
+	t.MaxIdleConnsPerHost = 8
+	t.IdleConnTimeout = 90 * time.Second
+	return t
 }
 
 func Send(ctx context.Context, c model.NotificationChannel, e model.NotificationEvent, settings model.Settings) error {
@@ -40,16 +56,18 @@ func Send(ctx context.Context, c model.NotificationChannel, e model.Notification
 	if c.Type == "email" {
 		return sendMail(ctx, c.Config, subject, body)
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	defer transport.CloseIdleConnections()
+	client := defaultNotifyClient
 	if c.Config.ProxyURL != "" {
 		proxy, err := url.Parse(c.Config.ProxyURL)
 		if err != nil {
 			return fmt.Errorf("通知代理地址无效")
 		}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DialContext = netguard.NewDialer().DialContext
+		defer transport.CloseIdleConnections()
 		transport.Proxy = http.ProxyURL(proxy)
+		client = &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	}
-	client := &http.Client{Transport: transport, Timeout: 15 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	return sendHTTP(ctx, client, c, e, subject, body)
 }
 
@@ -162,7 +180,7 @@ func sendMail(ctx context.Context, v model.NotificationConfig, subject, body str
 	tlsConfig := &tls.Config{ServerName: strings.Trim(v.Host, "[]"), MinVersion: tls.VersionTLS12}
 	var conn net.Conn
 	var err error
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, Control: netguard.DialControl}
 	if v.Security == "tls" {
 		conn, err = (&tls.Dialer{NetDialer: dialer, Config: tlsConfig}).DialContext(ctx, "tcp", address)
 	} else {
@@ -198,25 +216,39 @@ func sendMail(ctx context.Context, v model.NotificationConfig, subject, body str
 	if err = client.Mail(from.Address); err != nil {
 		return fmt.Errorf("SMTP 不接受发件人")
 	}
+	formattedTo := make([]string, 0, len(v.To))
 	for _, recipient := range v.To {
 		to, _ := mail.ParseAddress(recipient)
 		if err = client.Rcpt(to.Address); err != nil {
 			return fmt.Errorf("SMTP 不接受收件人")
 		}
+		formattedTo = append(formattedTo, to.String())
 	}
 	writer, err := client.Data()
 	if err != nil {
 		return fmt.Errorf("SMTP 不接受邮件内容")
 	}
 	subject = strings.NewReplacer("\r", " ", "\n", " ").Replace(subject)
-	message := "From: " + from.String() + "\r\nTo: " + strings.Join(v.To, ", ") + "\r\nSubject: " + mime.QEncoding.Encode("UTF-8", subject) + "\r\nDate: " + time.Now().Format(time.RFC1123Z) + "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
 	encoded := base64.StdEncoding.EncodeToString([]byte(body))
+	var builder strings.Builder
+	builder.Grow(256 + len(encoded) + (len(encoded)/76+1)*2)
+	builder.WriteString("From: ")
+	builder.WriteString(from.String())
+	builder.WriteString("\r\nTo: ")
+	builder.WriteString(strings.Join(formattedTo, ", "))
+	builder.WriteString("\r\nSubject: ")
+	builder.WriteString(mime.QEncoding.Encode("UTF-8", subject))
+	builder.WriteString("\r\nDate: ")
+	builder.WriteString(time.Now().Format(time.RFC1123Z))
+	builder.WriteString("\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
 	for len(encoded) > 76 {
-		message += encoded[:76] + "\r\n"
+		builder.WriteString(encoded[:76])
+		builder.WriteString("\r\n")
 		encoded = encoded[76:]
 	}
-	message += encoded + "\r\n"
-	if _, err = io.WriteString(writer, message); err != nil {
+	builder.WriteString(encoded)
+	builder.WriteString("\r\n")
+	if _, err = io.WriteString(writer, builder.String()); err != nil {
 		return fmt.Errorf("SMTP 邮件发送失败")
 	}
 	if err = writer.Close(); err != nil {

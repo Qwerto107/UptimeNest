@@ -43,13 +43,14 @@ func (e *Engine) Subscribe(handler StateHandler) {
 
 // Reload 只重启配置有变化的监控；未修改的监控保持原来的检测节奏。
 func (e *Engine) Reload(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	items, err := e.store.Monitors(ctx)
 	if err != nil {
 		return err
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	active := map[int64]bool{}
+	var toStart []model.Monitor
 	for _, m := range items {
 		if !m.Enabled {
 			continue
@@ -62,10 +63,22 @@ func (e *Engine) Reload(ctx context.Context) error {
 		if found {
 			old.cancel()
 		}
+		toStart = append(toStart, m)
+	}
+	// 同时启动多个监控时平滑分散首次探测时间，避免瞬时脉冲。
+	for i, m := range toStart {
+		var initialDelay time.Duration
+		if len(toStart) > 1 {
+			maxJitter := min(time.Duration(m.Interval)*time.Second, 5*time.Second)
+			initialDelay = time.Duration(i) * maxJitter / time.Duration(len(toStart))
+		}
 		workerCtx, cancel := context.WithCancel(e.ctx)
 		e.workers[m.ID] = worker{config: m, cancel: cancel}
 		e.wg.Add(1)
-		go func(config model.Monitor) { defer e.wg.Done(); e.run(workerCtx, config) }(m)
+		go func(config model.Monitor, delay time.Duration) {
+			defer e.wg.Done()
+			e.run(workerCtx, config, delay)
+		}(m, initialDelay)
 	}
 	for id, task := range e.workers {
 		if !active[id] {
@@ -88,7 +101,10 @@ func (e *Engine) StopMonitor(id int64) {
 
 func (e *Engine) Wait() { e.wg.Wait() }
 
-func (e *Engine) run(ctx context.Context, m model.Monitor) {
+func (e *Engine) run(ctx context.Context, m model.Monitor, initialDelay time.Duration) {
+	if initialDelay > 0 && !waitDuration(ctx, initialDelay) {
+		return
+	}
 cycles:
 	for {
 		if ctx.Err() != nil {
@@ -148,7 +164,11 @@ cycles:
 }
 
 func wait(ctx context.Context, seconds int) bool {
-	timer := time.NewTimer(time.Duration(seconds) * time.Second)
+	return waitDuration(ctx, time.Duration(seconds)*time.Second)
+}
+
+func waitDuration(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-timer.C:

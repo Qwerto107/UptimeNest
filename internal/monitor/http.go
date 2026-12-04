@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -10,9 +11,11 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
+	"github.com/Qwerto107/UptimeNest/internal/netguard"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 )
@@ -103,12 +106,14 @@ func probeHTTP(ctx context.Context, m model.Monitor, ua string, h *model.Heartbe
 		ip:      options.ConnectIP,
 	}
 	tcp.Proxy = transport.proxy
+	dialer := netguard.NewDialer()
 	if options.ConnectIP != "" {
-		dialer := &net.Dialer{}
 		// 只替换连接地址，URL、Host、TLS SNI 和证书校验继续使用原域名。
 		tcp.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, transport.connectAddress(address))
 		}
+	} else {
+		tcp.DialContext = dialer.DialContext
 	}
 	client := &http.Client{Transport: transport}
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
@@ -144,7 +149,7 @@ func probeHTTP(ctx context.Context, m model.Monitor, ua string, h *model.Heartbe
 	resp, err := client.Do(req)
 	if err != nil {
 		readFailedCertificate(err, h)
-		return err
+		return netguard.SanitizeURLError(err)
 	}
 	defer resp.Body.Close()
 	h.HTTPVersion = resp.Proto
@@ -177,15 +182,53 @@ func sameHTTPOrigin(a, b *url.URL) bool {
 	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
 
-// authorizeOAuth2 每次检测通过客户端凭据取得令牌，不记录令牌响应或客户端密钥。
-func authorizeOAuth2(ctx context.Context, req *http.Request, auth model.HTTPAuth) error {
-	tokenTransport := &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true}
-	defer tokenTransport.CloseIdleConnections()
-	tokenClient := &http.Client{
-		Transport:     tokenTransport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+var oauth2TokenClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         netguard.NewDialer().DialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     90 * time.Second,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+type cachedOAuth2Token struct {
+	token   *oauth2.Token
+	updated time.Time
+}
+
+var (
+	oauth2CacheMu sync.Mutex
+	oauth2Cache   = map[[32]byte]cachedOAuth2Token{}
+)
+
+func oauth2CacheKey(auth model.HTTPAuth) [32]byte {
+	h := sha256.New()
+	for _, part := range []string{auth.TokenURL, auth.ClientID, auth.ClientSecret, auth.Scope, auth.TokenAuthMethod} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
 	}
-	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, tokenClient)
+	var key [32]byte
+	h.Sum(key[:0])
+	return key
+}
+
+// authorizeOAuth2 复用未过期的客户端凭据令牌，减少重复向认证服务换取令牌，且不记录令牌响应或密钥。
+func authorizeOAuth2(ctx context.Context, req *http.Request, auth model.HTTPAuth) error {
+	key := oauth2CacheKey(auth)
+	now := time.Now()
+	oauth2CacheMu.Lock()
+	if entry, ok := oauth2Cache[key]; ok && entry.token.Valid() && !entry.token.Expiry.IsZero() && entry.token.Expiry.After(now.Add(15*time.Second)) {
+		token := entry.token
+		oauth2CacheMu.Unlock()
+		token.SetAuthHeader(req)
+		return nil
+	}
+	oauth2CacheMu.Unlock()
+
+	tokenCtx := context.WithValue(ctx, oauth2.HTTPClient, oauth2TokenClient)
 	style := oauth2.AuthStyleInHeader
 	if auth.TokenAuthMethod == "body" {
 		style = oauth2.AuthStyleInParams
@@ -200,6 +243,21 @@ func authorizeOAuth2(ctx context.Context, req *http.Request, auth model.HTTPAuth
 	token, err := config.Token(tokenCtx)
 	if err != nil || !token.Valid() {
 		return fmt.Errorf("OAuth2 获取访问令牌失败，请检查 Token URL 和客户端凭据")
+	}
+	if !token.Expiry.IsZero() && token.Expiry.After(time.Now().Add(15*time.Second)) {
+		oauth2CacheMu.Lock()
+		if len(oauth2Cache) >= 128 {
+			var oldestKey [32]byte
+			var oldestTime time.Time
+			for k, entry := range oauth2Cache {
+				if !entry.token.Valid() || oldestTime.IsZero() || entry.updated.Before(oldestTime) {
+					oldestKey, oldestTime = k, entry.updated
+				}
+			}
+			delete(oauth2Cache, oldestKey)
+		}
+		oauth2Cache[key] = cachedOAuth2Token{token: token, updated: time.Now()}
+		oauth2CacheMu.Unlock()
 	}
 	token.SetAuthHeader(req)
 	return nil

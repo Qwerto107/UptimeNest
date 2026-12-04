@@ -21,7 +21,7 @@ import StatusConnectionMeta from '@/components/StatusConnectionMeta.vue'
 import StatusSignal from '@/components/StatusSignal.vue'
 import FailureHighlight from '@/components/FailureHighlight.vue'
 import AnimatedValue from '@/components/AnimatedValue.vue'
-import RefreshIcon from '@/components/RefreshIcon.vue'
+import RefreshCountdown from '@/components/RefreshCountdown.vue'
 import { useMotion } from '@/composables/useMotion'
 import '@/styles/status.css'
 import PaginationControls from '@/components/PaginationControls.vue'
@@ -62,6 +62,7 @@ const { data, loading, error, refresh, refreshing, secondsUntilRefresh } = useRe
   updatedAt.value = Date.now()
   return value
 }, 30000)
+const countdownState = { seconds: secondsUntilRefresh }
 
 const monitors = computed(() => data.value?.monitors || [])
 const { page, pageSize, offset } = usePagination(computed(() => monitors.value.length), 25)
@@ -197,19 +198,7 @@ function protocol(monitor: PublicMonitor) {
               </p>
             </div>
           </div>
-          <div class="pulse-refresh-controls">
-          <span class="pulse-next-refresh pulse-mono" :title="t('status.refreshCountdown', { seconds: secondsUntilRefresh })">{{ refreshing ? t('status.refreshing') : `${secondsUntilRefresh}s` }}</span>
-          <button
-            class="pulse-refresh"
-            type="button"
-            :disabled="refreshing"
-            :aria-label="t('common.refresh')"
-            :title="t('common.refresh')"
-            @click="refresh"
-          >
-            <RefreshIcon :size="14" :refreshing="refreshing" />
-          </button>
-          </div>
+          <RefreshCountdown :countdown="countdownState" :refreshing="refreshing" @refresh="refresh" />
         </section>
 
         <main class="pulse-main">

@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, defineAsyncComponent } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
-import { Select } from '@/components/ui/select'
+
+// 仅在总数超过 25 需要显示分页栏时按需加载下拉组件，减轻小型状态页首屏体积。
+const AsyncSelect = defineAsyncComponent(() => import('@/components/ui/select').then((module) => module.Select))
 
 const page = defineModel<number>('page', { required: true })
 const pageSize = defineModel<number>('pageSize', { required: true })
@@ -15,7 +17,7 @@ const pages = computed(() => Math.max(1, Math.ceil(props.total / pageSize.value)
   <nav v-if="total > 25" class="list-pagination" :aria-label="t('pagination.label', { name: label })">
     <span>{{ label }} {{ (page - 1) * pageSize + 1 }}–{{ Math.min(page * pageSize, total) }} / {{ total }}</span>
     <div class="pagination-actions">
-      <Select
+      <AsyncSelect
         v-model="pageSize"
         side="top"
         :aria-label="t('pagination.size')"

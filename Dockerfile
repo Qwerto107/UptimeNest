@@ -46,7 +46,8 @@ COPY --from=runtime-files /etc/passwd /etc/passwd
 COPY --from=runtime-files /etc/group /etc/group
 COPY --from=runtime-files --chown=65532:65532 /app/data /app/data
 ENV UPTIMENEST_ADDRESS=0.0.0.0:8090 \
-    UPTIMENEST_DB_DSN=/app/data/uptimenest.db
+    UPTIMENEST_DB_DSN=/app/data/uptimenest.db \
+    UPTIMENEST_SECRET_KEY_FILE=/app/data/secret.key
 USER 65532:65532
 WORKDIR /app
 EXPOSE 8090

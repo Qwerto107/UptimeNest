@@ -44,6 +44,13 @@ export const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
+let sessionVerifiedAt = 0
+const SESSION_CACHE_MS = 30_000
+
+export function clearSessionCache() {
+  sessionVerifiedAt = 0
+}
+
 router.beforeEach(async (to) => {
   if (to.path === '/') {
     // 确认路由前解析入口，避免先显示首页标题栏再跳转到状态页。
@@ -57,10 +64,17 @@ router.beforeEach(async (to) => {
     return true
   }
   if (!to.meta.admin) return true
+  // 后台切页短时复用会话检查结果，避免每次跳转都串行阻塞一次 RTT；401 事件与登出会立即失效缓存。
+  if (Date.now() - sessionVerifiedAt < SESSION_CACHE_MS) return true
   try {
     const session = await request<Session>('/admin/session')
-    if (!session.authenticated) return '/admin/login'
+    if (!session.authenticated) {
+      sessionVerifiedAt = 0
+      return '/admin/login'
+    }
+    sessionVerifiedAt = Date.now()
   } catch {
+    sessionVerifiedAt = 0
     return '/admin/login'
   }
   return true

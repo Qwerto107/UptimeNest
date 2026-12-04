@@ -13,7 +13,7 @@ const router = useRouter()
 const { data, loading, error, refresh } = useResource(async () => {
   const value = await loadBootstrap()
   if (value.entryPage === 'admin') await router.replace('/admin')
-  else if (value.defaultPanel) await router.replace(`/status/${value.defaultPanel}`)
+  else if (value.defaultPanel) await router.replace(`/status/${encodeURIComponent(value.defaultPanel)}`)
   return value
 })
 </script>

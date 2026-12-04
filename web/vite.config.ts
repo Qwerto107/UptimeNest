@@ -24,6 +24,19 @@ export default defineConfig({
   define: { "import.meta.env.VITE_COMMIT_HASH": JSON.stringify(commitHash()) },
   plugins: [vue(), tailwindcss()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+  build: {
+    rollupOptions: {
+      output: {
+        experimentalMinChunkSize: 8192,
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (id.includes("reka-ui") || id.includes("@floating-ui")) return "vendor-ui";
+          if (id.includes("vue-draggable-plus") || id.includes("sortablejs")) return "vendor-drag";
+          if (id.includes("vue-router") || id.includes("vue-i18n") || id.includes("@intlify") || id.includes("@vue") || id.includes("/vue/")) return "vendor-vue";
+        },
+      },
+    },
+  },
   server: {
     proxy: { "/api": { target: "http://127.0.0.1:8090", changeOrigin: false } },
   },

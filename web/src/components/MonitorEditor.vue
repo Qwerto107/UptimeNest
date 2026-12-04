@@ -126,7 +126,15 @@ watch(
   },
 )
 watch(open, (value) => {
-  if (!value) return
+  if (!value) {
+    // 弹窗关闭后及时清理敏感凭据，避免明文密码、密钥和自定义头滞留在常驻组件内存中。
+    form.http = defaultHTTPOptions()
+    form.websocket = defaultWebSocketOptions()
+    form.grpc = defaultGRPCOptions()
+    configured.value = []
+    clearSecrets.value = []
+    return
+  }
   tab.value = 'basics'
   const next = props.monitor || defaults()
   configured.value = [...(next.configured || [])]

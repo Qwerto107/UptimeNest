@@ -62,7 +62,8 @@ const newGroupParent = ref(0)
 const groupDeleteOpen = ref(false)
 const deletingGroup = ref<Group | null>(null)
 const { busy, run } = useAction()
-const { heartbeatCount, resizeHeartbeat } = useHeartbeatCount(60, () => void refresh())
+// 后台监控列表每行心跳条较窄，首次请求按 90 条上限估算，若实际容器更宽再按需补取。
+const { heartbeatCount, resizeHeartbeat } = useHeartbeatCount(60, () => void refresh(), 90)
 const { data, loading, error, refresh, refreshing } = useResource(async (signal) => {
   const [monitors, groups] = await Promise.all([
     request<MonitorView[]>(`/admin/monitors?heartbeatCount=${heartbeatCount.value}`, { signal }),
@@ -75,17 +76,20 @@ watch(data, (value) => {
   // 当前筛选分组被删除后恢复全部分组，避免列表停留在失效的筛选上。
   if (!value.groups.some((group) => String(group.id) === groupId.value)) groupId.value = 'all'
 })
-const filtered = computed(() =>
-  (data.value?.monitors || []).filter((m) => {
-    const query = search.value.trim().toLowerCase()
-    const path = choices.value.find((group) => group.id === m.groupId)?.label || ''
+const choices = computed(() => groupChoices(data.value?.groups || []))
+const choiceLabelMap = computed(() => new Map(choices.value.map((group) => [group.id, group.label])))
+const groupParentMap = computed(() => new Map((data.value?.groups || []).map((group) => [group.id, group.parentId || 0])))
+const filtered = computed(() => {
+  const query = search.value.trim().toLowerCase()
+  const labels = choiceLabelMap.value
+  return (data.value?.monitors || []).filter((m) => {
+    const path = labels.get(m.groupId) || ''
     if (query && !`${m.name} ${m.target} ${m.tags.join(' ')} ${path}`.toLowerCase().includes(query))
       return false
     if (groupId.value !== 'all' && !selectedGroups.value.has(m.groupId)) return false
     return status.value === 'all' || m.summary.status === status.value
-  }),
-)
-const choices = computed(() => groupChoices(data.value?.groups || []))
+  })
+})
 const selectedGroups = computed(() => {
   if (groupId.value === '0') return new Set([0])
   return descendantGroups(data.value?.groups || [], Number(groupId.value))
@@ -95,12 +99,12 @@ const searching = computed(
 )
 const visibleGroupIds = computed(() => {
   const ids = new Set<number>()
-  const groups = data.value?.groups || []
+  const parents = groupParentMap.value
   const query = search.value.trim().toLowerCase()
   const includeParents = (id: number) => {
     while (id && !ids.has(id)) {
       ids.add(id)
-      id = groups.find((group) => group.id === id)?.parentId || 0
+      id = parents.get(id) || 0
     }
   }
   for (const monitor of filtered.value) includeParents(monitor.groupId)

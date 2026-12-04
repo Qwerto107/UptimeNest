@@ -136,8 +136,12 @@ const chart = computed(() => {
     if (!previous?.measured || !point.measured || !contiguous(previous, point) || (point.beat.status !== 'down' && previous.beat.status !== 'down')) return []
     return [`M${previous.x.toFixed(2)} ${previous.y.toFixed(2)}L${point.x.toFixed(2)} ${point.y.toFixed(2)}`]
   }).join(' ')
+  const envelope = points
+    .filter((point) => point.beat.bucket && point.measured)
+    .map((point) => `M${point.x.toFixed(2)} ${point.maximumY.toFixed(2)}V${point.minimumY.toFixed(2)}`)
+    .join(' ')
   return {
-    points, start, end, ceiling, spans, abnormal, line: paths.join(' '), area: areas.join(' '),
+    points, start, end, ceiling, spans, abnormal, envelope, line: paths.join(' '), area: areas.join(' '),
     responses: points.filter((point) => point.beat.status === 'down' && point.measured),
     recoveries: points.filter((point) => point.recovered),
     hasMeasurements: points.some((point) => point.measured),
@@ -280,7 +284,7 @@ function moveSelection(event: KeyboardEvent) {
           </g>
           <g :clip-path="`url(#${revealId})`">
           <path :d="chart.area" class="pulse-latency-area" />
-          <path v-for="point in chart.points.filter((point) => point.beat.bucket && point.measured)" :key="point.index" :d="`M${point.x} ${point.maximumY}V${point.minimumY}`" class="pulse-latency-envelope" />
+          <path v-if="chart.envelope" :d="chart.envelope" class="pulse-latency-envelope" />
           <path :d="chart.line" class="pulse-latency-line" />
           <path :d="chart.abnormal" class="pulse-latency-abnormal" />
           <path :d="chart.missing" class="pulse-latency-missing" />
