@@ -6,6 +6,12 @@
 
 ## Unreleased
 
+## v0.6.6 · 2026-12-04
+
+- **Backend security hardening**: Enforce outbound IP validation via `net.Dialer.Control` across probes and notification channels (always blocking cloud metadata/link-local addresses, with optional `UPTIMENEST_BLOCK_PRIVATE_TARGETS=true` for private/loopback ranges); prevent credential inheritance when monitor or notification targets/proxies change; enforce a minimum 8-character password length for new passwords, auto-enable Cookie `Secure` over HTTPS/trusted proxies, add `Sec-Fetch-Site`/`Referer` CSRF checks, redact URL query parameters in probe errors, cap Webhook JSON template nesting depth, and harden container `tmpfs`.
+- **Backend performance**: Add HTTP Gzip compression; batch `ClearHistory` deletions to avoid holding the SQLite write lock; compute exact P95 in `LatencyHistory` with linear-time quickselect; cache public panel/bootstrap ETags, embedded static ETags, parsed `TrustedProxies` CIDRs, and OAuth2 access tokens; parallelize notification delivery with pooled HTTP transports and batch monitor existence checks in `SavePanel`.
+- **Frontend security & performance**: Send `X-Requested-With` on state-changing requests, clear sensitive form fields from memory on submit/close, and add `rel="noopener noreferrer"` and `encodeURIComponent` for status links; isolate the status page countdown to eliminate per-second full-page re-renders, lazy-load pagination `Select`, merge latency chart envelope SVG paths, remove unused `tw-animate-css`, and optimize Vite chunk splitting, admin polling, and route session caching.
+
 ## v0.6.5 · 2026-11-26
 
 - Deleting a monitor stops its checks and removes it from lists and panels. Heartbeats and logs are purged in batches in the background, with cleanup resuming after a restart. The database schema advances to version 7.

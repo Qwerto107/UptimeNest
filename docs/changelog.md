@@ -6,6 +6,12 @@
 
 ## 未发布
 
+## v0.6.6 · 2026-12-04
+
+- **后端安全加固**：为所有探针与通知渠道接入出站 IP 安全校验（默认拦截云元数据/链路本地地址，支持 `UPTIMENEST_BLOCK_PRIVATE_TARGETS=true` 拦截私网与环回地址）；修补监控与通知渠道目标或代理变更时的凭据继承外带风险；新密码强制至少 8 位字符，HTTPS/可信代理自动启用 Cookie `Secure`，补充 `Sec-Fetch-Site` 与 `Referer` 校验、URL 错误查询参数脱敏、Webhook JSON 模板深度限制及容器 `tmpfs` 加固。
+- **后端性能优化**：新增 HTTP Gzip 响应压缩；`ClearHistory` 改为分批删除避免阻塞 SQLite 写锁；`LatencyHistory` 改用线性期望时间快速选择计算精确 P95；缓存公开面板/bootstrap ETag、内嵌静态资源 ETag、可信代理 CIDR 与 OAuth2 访问令牌；通知队列并发投递并复用 HTTP 连接池，消除 `SavePanel` N+1 查询。
+- **前端安全与性能**：状态变更请求统一附带 `X-Requested-With` 头，提交或关闭编辑器时立即清空内存中的敏感凭据，补全外链 `rel="noopener noreferrer"` 与 `slug` 编码；抽离状态页刷新倒计时子组件消除每秒全页重渲染，按需加载分页下拉，合并延迟图 SVG 包络路径，移除未使用 `tw-animate-css` 并优化 Vite 分包与后台轮询/路由鉴权缓存。
+
 ## v0.6.5 · 2026-11-26
 
 - 删除监控后立即停止探测并从列表和面板移除。后台分批清理心跳和日志，重启后继续未完成的清理。数据库结构升级为版本 7。
