@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
@@ -16,6 +17,49 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/idna"
 )
+
+const (
+	h3FailureTTL      = 15 * time.Minute
+	h3FailureMaxItems = 1024
+)
+
+var (
+	h3FailureMu    sync.Mutex
+	h3FailureCache = map[string]time.Time{}
+)
+
+// h3RecentlyFailed 判断目标在 auto 模式下近期是否 QUIC 握手失败，避免每次探测重复等待 UDP 超时。
+func h3RecentlyFailed(key string) bool {
+	now := time.Now()
+	h3FailureMu.Lock()
+	defer h3FailureMu.Unlock()
+	expires, ok := h3FailureCache[key]
+	if !ok {
+		return false
+	}
+	if now.After(expires) {
+		delete(h3FailureCache, key)
+		return false
+	}
+	return true
+}
+
+func markH3Failed(key string) {
+	now := time.Now()
+	h3FailureMu.Lock()
+	defer h3FailureMu.Unlock()
+	if len(h3FailureCache) >= h3FailureMaxItems {
+		for k, exp := range h3FailureCache {
+			if now.After(exp) {
+				delete(h3FailureCache, k)
+			}
+		}
+		if len(h3FailureCache) >= h3FailureMaxItems {
+			clear(h3FailureCache)
+		}
+	}
+	h3FailureCache[key] = now.Add(h3FailureTTL)
+}
 
 // probeTransport 在发送 HTTP 请求前完成 QUIC 握手；仅握手失败可自动回退，避免重发 POST。
 type probeTransport struct {
@@ -86,6 +130,11 @@ func (t *probeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if port == "" {
 		port = "443"
 	}
+	targetAddr := t.connectAddress(net.JoinHostPort(req.URL.Hostname(), port))
+	h3Key := targetAddr + "|" + tlsConfig.ServerName
+	if t.version == "auto" && h3RecentlyFailed(h3Key) {
+		return t.tcp.RoundTrip(req)
+	}
 	budget := t.timeout
 	if t.version == "auto" {
 		budget = min(2*time.Second, t.timeout/3)
@@ -93,10 +142,11 @@ func (t *probeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	dialCtx, cancel := context.WithTimeout(req.Context(), budget)
 	start := time.Now()
 	// 不使用 DialAddrEarly，不主动启用 0-RTT；详情只报告连接的真实使用状态。
-	conn, err := quic.DialAddr(dialCtx, t.connectAddress(net.JoinHostPort(req.URL.Hostname(), port)), tlsConfig, &quic.Config{HandshakeIdleTimeout: budget})
+	conn, err := quic.DialAddr(dialCtx, targetAddr, tlsConfig, &quic.Config{HandshakeIdleTimeout: budget})
 	cancel()
 	if err != nil {
 		if t.version == "auto" && req.Context().Err() == nil {
+			markH3Failed(h3Key)
 			return t.tcp.RoundTrip(req)
 		}
 		return nil, fmt.Errorf("HTTP/3 连接失败：%w", err)

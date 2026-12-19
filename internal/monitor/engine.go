@@ -65,11 +65,11 @@ func (e *Engine) Reload(ctx context.Context) error {
 		}
 		toStart = append(toStart, m)
 	}
-	// 同时启动多个监控时平滑分散首次探测时间，避免瞬时脉冲。
+	// 同时启动多个监控时在最长 60 秒窗口内分散首次探测，避免心跳写入集中撞锁。
 	for i, m := range toStart {
 		var initialDelay time.Duration
 		if len(toStart) > 1 {
-			maxJitter := min(time.Duration(m.Interval)*time.Second, 5*time.Second)
+			maxJitter := min(time.Duration(m.Interval)*time.Second, 60*time.Second)
 			initialDelay = time.Duration(i) * maxJitter / time.Duration(len(toStart))
 		}
 		workerCtx, cancel := context.WithCancel(e.ctx)
@@ -178,8 +178,12 @@ func waitDuration(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// RunCleanup 启动时及每小时执行保留策略；与管理员手动清理使用同一实现。
+// RunCleanup 启动延迟后及每小时执行保留策略；与管理员手动清理使用同一实现。
 func RunCleanup(ctx context.Context, s *store.Store) {
+	// 启动后延迟 30 秒再首次清理，避免刚启动就与首屏请求争抢 SQLite 写锁和缓存。
+	if !waitDuration(ctx, 30*time.Second) {
+		return
+	}
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	for {
