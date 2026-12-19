@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { AlertCircle, LoaderCircle } from 'lucide-vue-next'
 import { useI18n } from 'vue-i18n'
-import { Button } from '@/components/ui/button'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import PageSkeleton from '@/components/PageSkeleton.vue'
 import type { StatusPageView } from '@/types'
@@ -30,6 +29,6 @@ const { t } = useI18n()
       <p>{{ error }}</p>
       <p v-if="hasData" class="mt-1 text-xs">{{ t('common.previousData') }}</p>
     </div>
-    <Button variant="outline" size="sm" @click="$emit('retry')">{{ t('common.retry') }}</Button>
+    <button type="button" class="ui-button ui-btn ui-btn-outline ui-btn-sm" @click="$emit('retry')">{{ t('common.retry') }}</button>
   </div>
 </template>

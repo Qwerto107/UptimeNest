@@ -1,7 +1,7 @@
 import { createApp } from 'vue'
 import { i18n } from './i18n'
 import { router } from './router'
-import { initTheme } from './composables/useApp'
+import { initTheme, readInlineBootstrapSync } from './composables/useApp'
 import { version } from '../package.json'
 import App from './App.vue'
 import './styles.css'
@@ -14,4 +14,6 @@ console.info(
 console.info('%c' + i18n.global.t('status.copyright'), 'color:#087f5b;font-family:monospace;')
 
 initTheme()
+// 挂载前先读取服务端内联的引导配置，避免首次渲染时语言或默认视图闪烁。
+readInlineBootstrapSync()
 createApp(App).use(i18n).use(router).mount('#app')

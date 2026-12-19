@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { useDocumentVisibility, useIntersectionObserver } from '@vueuse/core'
+import { observeSharedIntersection, useSharedDocumentVisibility } from '@/composables/useBrowserState'
 import type { MonitorStatus } from '@/types'
 import { useMotion } from '@/composables/useMotion'
 
@@ -8,13 +8,13 @@ const props = defineProps<{ status: MonitorStatus }>()
 const edge = ref<HTMLElement>()
 const flash = ref<HTMLElement>()
 const { animate, reducedMotion } = useMotion()
-const visibility = useDocumentVisibility()
+const visibility = useSharedDocumentVisibility()
 const inView = ref(false)
 const pending = ref(props.status === 'down')
 const row = computed(() => edge.value?.parentElement)
 let frame = 0
 let animations: Animation[] = []
-useIntersectionObserver(row, ([entry]) => { inView.value = !!entry?.isIntersecting })
+observeSharedIntersection(row, (intersecting) => { inView.value = intersecting })
 
 function cancelHighlight() {
   cancelAnimationFrame(frame)

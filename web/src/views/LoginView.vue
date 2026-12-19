@@ -14,6 +14,7 @@ import LoadState from '@/components/LoadState.vue'
 import Field from '@/components/Field.vue'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
+import '@/styles/admin.css'
 const { t } = useI18n()
 const router = useRouter()
 const password = ref('')

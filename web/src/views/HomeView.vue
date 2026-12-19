@@ -7,7 +7,6 @@ import Brand from '@/components/Brand.vue'
 import ThemeToggle from '@/components/ThemeToggle.vue'
 import LoadState from '@/components/LoadState.vue'
 import EmptyState from '@/components/EmptyState.vue'
-import { Button } from '@/components/ui/button'
 const { t } = useI18n()
 const router = useRouter()
 const { data, loading, error, refresh } = useResource(async () => {
@@ -32,9 +31,7 @@ const { data, loading, error, refresh } = useResource(async () => {
         :title="t('status.noPanelTitle')"
         :description="t('status.noPanelDescription')"
       >
-        <Button as-child>
-          <RouterLink to="/admin">{{ t('nav.admin') }}</RouterLink>
-        </Button>
+        <RouterLink class="ui-button ui-btn ui-btn-default ui-btn-md" to="/admin">{{ t('nav.admin') }}</RouterLink>
       </EmptyState>
     </main>
   </div>

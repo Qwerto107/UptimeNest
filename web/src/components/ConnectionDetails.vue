@@ -51,3 +51,31 @@ const { t } = useI18n()
     </div>
   </dl>
 </template>
+
+<style>
+/* 连接详情样式随详情组件按需加载，保持状态页与后台详情共用一致布局。 */
+.connection-details {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px 24px;
+  padding: 20px 0 0;
+  margin: 0;
+}
+.connection-details dt {
+  margin-bottom: 4px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.connection-details dd {
+  margin: 0;
+  font-family: 'Pulse Mono', monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .connection-details {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+}
+</style>

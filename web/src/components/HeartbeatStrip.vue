@@ -1,11 +1,24 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { useDevicePixelRatio, useDocumentVisibility, useIntersectionObserver, usePreferredReducedMotion, useResizeObserver } from '@vueuse/core'
+import { useResizeObserver } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import type { HeartbeatPoint } from '@/types'
 import { dark } from '@/composables/useApp'
+import {
+  observeSharedIntersection,
+  useSharedDocumentVisibility,
+  useSharedPixelRatio,
+  useSharedReducedMotion,
+} from '@/composables/useBrowserState'
 import { formatTime, latency } from '@/lib/format'
-import { cancelHeartbeatLayout, scheduleHeartbeatLayout } from '@/lib/heartbeat-layout'
+import {
+  cancelHeartbeatLayout,
+  cancelHeartbeatReveal,
+  readHeartbeatPalette,
+  scheduleHeartbeatLayout,
+  scheduleHeartbeatReveal,
+  type HeartbeatPalette,
+} from '@/lib/heartbeat-layout'
 
 const props = defineProps<{ beats: HeartbeatPoint[] }>()
 const emit = defineEmits<{ capacity: [count: number] }>()
@@ -14,9 +27,9 @@ const strip = ref<HTMLDivElement>()
 const canvas = ref<HTMLCanvasElement>()
 const activeIndex = ref<number>()
 const inView = ref(false)
-const visibility = useDocumentVisibility()
-const reducedMotion = usePreferredReducedMotion()
-const { pixelRatio } = useDevicePixelRatio()
+const visibility = useSharedDocumentVisibility()
+const reducedMotion = useSharedReducedMotion()
+const pixelRatio = useSharedPixelRatio()
 const layout = shallowRef({ left: 0, width: 0, pixels: 0, height: 20, first: 0, bar: 0, gap: 0, count: 0 })
 const slotCount = computed(() => layout.value.count)
 const slots = computed(() => {
@@ -26,26 +39,22 @@ const slots = computed(() => {
   return [...Array<null>(Math.max(0, count - recent.length)).fill(null), ...recent]
 })
 const bitmap = document.createElement('canvas')
-let palette = { up: '', down: '', empty: '' }
+let palette: HeartbeatPalette = { up: '', down: '', empty: '' }
 let previousGeometry = ''
+let drawnSignature = ''
+let drawnSlots: (HeartbeatPoint | null)[] = []
 let introduced = false
-let revealFrame = 0
 let revealStart = 0
 let revealProgress = 1
 
 function measure() {
   if (!strip.value) return
   const rect = strip.value.getBoundingClientRect()
-  const style = getComputedStyle(strip.value)
-  const width = parseFloat(style.width)
+  const width = strip.value.offsetWidth
   if (!rect.width || !width) return
   const ratio = pixelRatio.value
-  const colors = {
-    up: style.getPropertyValue('--pulse-ok').trim() || style.getPropertyValue('--heartbeat').trim(),
-    down: style.getPropertyValue('--pulse-down').trim() || style.getPropertyValue('--heartbeat-down').trim(),
-    empty: style.getPropertyValue('--pulse-empty').trim() || style.getPropertyValue('--heartbeat-empty').trim(),
-  }
-  const geometry = [rect.left, rect.width, width, ratio, ...Object.values(colors)].join(',')
+  const colors = readHeartbeatPalette(strip.value)
+  const geometry = [rect.left, rect.width, width, ratio, colors.up, colors.down, colors.empty].join(',')
   if (geometry === previousGeometry) return
   const scale = rect.width / width
   const unit = scale * ratio
@@ -69,7 +78,7 @@ function measure() {
 function align() { scheduleHeartbeatLayout(measure) }
 useResizeObserver(strip, align)
 watch([pixelRatio, dark], align, { flush: 'post' })
-useIntersectionObserver(strip, ([entry]) => { inView.value = !!entry?.isIntersecting })
+observeSharedIntersection(strip, (visible) => { inView.value = visible })
 
 function drawBar(context: CanvasRenderingContext2D, index: number, active = false) {
   const { first, bar, gap, height } = layout.value
@@ -92,7 +101,7 @@ function paint() {
   if (!context || !layout.value.pixels) return
   context.clearRect(0, 0, element!.width, element!.height)
   context.save()
-  context.globalAlpha = revealProgress < 1 ? .5 : 1
+  context.globalAlpha = revealProgress < 1 ? 0.5 : 1
   context.drawImage(bitmap, 0, 0)
   context.restore()
   if (revealProgress < 1) {
@@ -113,43 +122,68 @@ function paint() {
   if (activeIndex.value !== undefined) drawBar(context, activeIndex.value, true)
 }
 
+function sameDrawnSlots(next: (HeartbeatPoint | null)[]) {
+  if (next.length !== drawnSlots.length) return false
+  for (let index = 0; index < next.length; index++) {
+    const prevBeat = drawnSlots[index]
+    const nextBeat = next[index]
+    if (!prevBeat && !nextBeat) continue
+    if (!prevBeat || !nextBeat) return false
+    if (prevBeat.time !== nextBeat.time || prevBeat.status !== nextBeat.status) return false
+  }
+  return true
+}
+
 function rebuild() {
-  if (!canvas.value || !layout.value.pixels) return
-  // 静态心跳只绘制一次；入场帧复用位图，避免逐帧重画所有细条。
-  bitmap.width = layout.value.pixels
-  bitmap.height = layout.value.height
-  canvas.value.width = bitmap.width
-  canvas.value.height = bitmap.height
+  const element = canvas.value
+  const { pixels, height, first, bar, gap } = layout.value
+  if (!element || !pixels) return
+  const nextSlots = slots.value
+  const signature = `${pixels},${height},${first},${bar},${gap},${palette.up},${palette.down},${palette.empty}`
+  // 几何尺寸、主题配色与每格心跳状态均未变化时跳过重绘，避免轮询触发整页画布重画。
+  if (signature === drawnSignature && sameDrawnSlots(nextSlots)) return
+  // 仅在物理像素尺寸变化时重设画布宽高，避免轮询反复销毁重建画布显存。
+  if (bitmap.width !== pixels || bitmap.height !== height) {
+    bitmap.width = pixels
+    bitmap.height = height
+  }
+  if (element.width !== pixels || element.height !== height) {
+    element.width = pixels
+    element.height = height
+  }
   const context = bitmap.getContext('2d')
   if (!context) return
-  for (let index = 0; index < slots.value.length; index++) drawBar(context, index)
+  context.clearRect(0, 0, pixels, height)
+  for (let index = 0; index < nextSlots.length; index++) drawBar(context, index)
+  drawnSignature = signature
+  drawnSlots = nextSlots
   paint()
 }
 watch([layout, () => props.beats], rebuild, { flush: 'post' })
 watch(activeIndex, paint, { flush: 'post' })
 
+function stepReveal(time: number) {
+  const duration = Math.min(520, Math.max(320, slotCount.value * 3 + 120))
+  revealProgress = Math.max(0, Math.min(1, (time - revealStart) / duration))
+  paint()
+  return revealProgress < 1
+}
+
 function stopIntro() {
-  cancelAnimationFrame(revealFrame)
-  revealFrame = 0
+  cancelHeartbeatReveal(stepReveal)
   revealProgress = 1
   paint()
 }
-function reveal(time: number) {
-  const duration = Math.min(1200, Math.max(800, slotCount.value * 6 + 200))
-  revealProgress = Math.max(0, Math.min(1, (time - revealStart) / duration))
-  paint()
-  if (revealProgress < 1) revealFrame = requestAnimationFrame(reveal)
-  else revealFrame = 0
-}
+
 watch([slotCount, inView, visibility, reducedMotion], ([count, visible, pageVisibility, motion]) => {
   if (motion === 'reduce') { introduced = true; stopIntro(); return }
   if (!visible || pageVisibility !== 'visible') { stopIntro(); return }
   if (!count || introduced) return
   introduced = true
-  revealStart = performance.now() + 120
+  revealStart = performance.now() + 40
   revealProgress = 0
   paint()
-  revealFrame = requestAnimationFrame(reveal)
+  scheduleHeartbeatReveal(stepReveal)
 }, { flush: 'post' })
 
 function selectPoint(event: PointerEvent) {
@@ -189,7 +223,7 @@ watch(() => activeIndex.value !== undefined, (open) => {
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', dismissOutside)
   cancelHeartbeatLayout(measure)
-  cancelAnimationFrame(revealFrame)
+  cancelHeartbeatReveal(stepReveal)
 })
 </script>
 

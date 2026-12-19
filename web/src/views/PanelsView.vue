@@ -34,9 +34,10 @@ const form = reactive<Panel>({
   isDefault: false,
 })
 const { data, loading, error, refresh } = useResource(async (signal) => {
+  // 面板编辑器只需监控项编号和名称，跳过心跳摘要查询以减轻服务端负载。
   const [panels, monitors] = await Promise.all([
     request<Panel[]>('/admin/panels', { signal }),
-    request<MonitorView[]>('/admin/monitors', { signal }),
+    request<MonitorView[]>('/admin/monitors?summary=0', { signal }),
   ])
   return { panels, monitors }
 })

@@ -22,6 +22,7 @@ import { useAction, notify } from '@/composables/useFeedback'
 import Brand from '@/components/Brand.vue'
 import ThemeToggle from '@/components/ThemeToggle.vue'
 import { Button } from '@/components/ui/button'
+import '@/styles/admin.css'
 const { t } = useI18n()
 const router = useRouter()
 const route = useRoute()

@@ -12,7 +12,6 @@ import { useHeartbeatCount } from '@/composables/useHeartbeatCount'
 import { formatTime, latency, percent } from '@/lib/format'
 import { statusViewItems } from '@/lib/status-views'
 import ThemeToggle from '@/components/ThemeToggle.vue'
-import { Button } from '@/components/ui/button'
 import LoadState from '@/components/LoadState.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import HeartbeatStrip from '@/components/HeartbeatStrip.vue'
@@ -43,7 +42,8 @@ watch(() => route.params.slug, () => { temporaryView.value = undefined })
 watch(view, (value) => { if (value === 'cards') expanded.value = expanded.value.slice(-1) })
 const pageElement = ref<HTMLElement>()
 const { animate, reducedMotion } = useMotion()
-const { heartbeatCount, resizeHeartbeat } = useHeartbeatCount(90, () => void refresh())
+// 状态页容器最大宽度为 960px，首屏心跳条按容器上限量化到后端缓存档位 {60, 90, 160}。
+const { heartbeatCount, resizeHeartbeat } = useHeartbeatCount(60, () => void refresh(), 160, 960, [60, 90, 160])
 
 const { data, loading, error, refresh, refreshing, secondsUntilRefresh } = useResource(async (signal) => {
   const [value] = await Promise.all([
@@ -61,7 +61,7 @@ const { data, loading, error, refresh, refreshing, secondsUntilRefresh } = useRe
   timezone.value = value.timezone
   updatedAt.value = Date.now()
   return value
-}, 30000)
+}, 30000, true)
 const countdownState = { seconds: secondsUntilRefresh }
 
 const monitors = computed(() => data.value?.monitors || [])
@@ -159,16 +159,25 @@ function protocol(monitor: PublicMonitor) {
         </RouterLink>
         <div class="pulse-tools">
           <ThemeToggle />
-          <Button v-if="bootstrap?.showGitHub" variant="ghost" size="icon" as-child>
-            <a href="https://github.com/Qwerto107/UptimeNest" target="_blank" rel="noopener noreferrer" :aria-label="t('nav.github')" :title="t('nav.github')">
-              <Github />
-            </a>
-          </Button>
-          <Button variant="ghost" size="icon" as-child>
-            <RouterLink to="/admin" :aria-label="t('nav.admin')" :title="t('nav.admin')">
-              <LayoutDashboard />
-            </RouterLink>
-          </Button>
+          <a
+            v-if="bootstrap?.showGitHub"
+            class="ui-button ui-btn ui-btn-ghost ui-btn-icon"
+            href="https://github.com/Qwerto107/UptimeNest"
+            target="_blank"
+            rel="noopener noreferrer"
+            :aria-label="t('nav.github')"
+            :title="t('nav.github')"
+          >
+            <Github />
+          </a>
+          <RouterLink
+            class="ui-button ui-btn ui-btn-ghost ui-btn-icon"
+            to="/admin"
+            :aria-label="t('nav.admin')"
+            :title="t('nav.admin')"
+          >
+            <LayoutDashboard />
+          </RouterLink>
         </div>
         <p v-if="data?.panel.description" class="pulse-panel-description">
           <span>{{ data.panel.description }}</span>

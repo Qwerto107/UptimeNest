@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { useDocumentVisibility, useIntersectionObserver, usePreferredReducedMotion } from '@vueuse/core'
+import {
+  observeSharedIntersection,
+  useSharedDocumentVisibility,
+  useSharedReducedMotion,
+} from '@/composables/useBrowserState'
 import type { MonitorStatus } from '@/types'
 
 defineProps<{ status: MonitorStatus }>()
 const signal = ref<HTMLElement>()
-const visible = useDocumentVisibility()
-const reduced = usePreferredReducedMotion()
+const visible = useSharedDocumentVisibility()
+const reduced = useSharedReducedMotion()
 const inView = ref(false)
-useIntersectionObserver(signal, ([entry]) => { inView.value = !!entry?.isIntersecting })
+observeSharedIntersection(signal, (intersecting) => { inView.value = intersecting })
 const running = computed(() => visible.value === 'visible' && inView.value && reduced.value !== 'reduce')
 </script>
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ArrowLeft, Pencil, Copy, Pause, Play, Trash2 } from 'lucide-vue-next'
@@ -29,11 +29,12 @@ const editorMonitor = ref<Monitor>()
 const duplicating = ref(false)
 const clearOpen = ref(false)
 const { busy, run } = useAction()
-const olderBeats = ref<Heartbeat[]>([])
-const olderLogs = ref<MonitorLog[]>([])
+const olderBeats = shallowRef<Heartbeat[]>([])
+const olderLogs = shallowRef<MonitorLog[]>([])
 const hasMoreBeats = ref(true)
 const hasMoreLogs = ref(true)
-const { heartbeatCount, resizeHeartbeat } = useHeartbeatCount(60, () => void refresh())
+// 详情页首屏按 160 条上限对齐后端缓存分桶，容器更宽时再按需补取。
+const { heartbeatCount, resizeHeartbeat } = useHeartbeatCount(60, () => void refresh(), 160)
 let cachedGroups: Group[] | null = null
 let cachedRetentionDays: number | null = null
 let loadMoreController: AbortController | null = null
@@ -98,7 +99,7 @@ async function loadMore() {
         `/admin/monitors/${id}/heartbeats?before=${before.id}&beforeTime=${before.time}`,
         { signal: controller.signal },
       )
-      olderBeats.value.push(...items)
+      olderBeats.value = [...olderBeats.value, ...items]
       hasMoreBeats.value = items.length === 100
     } else {
       const before = logs.value.at(-1)
@@ -107,7 +108,7 @@ async function loadMore() {
         `/admin/monitors/${id}/logs?before=${before.id}&beforeTime=${before.time}`,
         { signal: controller.signal },
       )
-      olderLogs.value.push(...items)
+      olderLogs.value = [...olderLogs.value, ...items]
       hasMoreLogs.value = items.length === 100
     }
   })

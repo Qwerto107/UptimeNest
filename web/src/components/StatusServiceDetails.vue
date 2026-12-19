@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import { defineAsyncComponent } from 'vue'
 import type { PublicMonitor } from '@/types'
 import { bootstrap } from '@/composables/useApp'
 import { useMotion } from '@/composables/useMotion'
 import HeartbeatStrip from '@/components/HeartbeatStrip.vue'
-import LatencyHistoryChart from '@/components/LatencyHistoryChart.vue'
-import ConnectionDetails from '@/components/ConnectionDetails.vue'
 import StatusConnectionMeta from '@/components/StatusConnectionMeta.vue'
+
+// 延迟图表与连接详情仅在用户展开服务行时按需加载，不阻塞状态页首屏。
+const LatencyHistoryChart = defineAsyncComponent(() => import('@/components/LatencyHistoryChart.vue'))
+const ConnectionDetails = defineAsyncComponent(() => import('@/components/ConnectionDetails.vue'))
 const props = defineProps<{ monitor: PublicMonitor; open: boolean; condensed?: boolean; grid?: boolean; column?: number }>()
 const emit = defineEmits<{ capacity: [count: number] }>()
 const { animate, reducedMotion } = useMotion()

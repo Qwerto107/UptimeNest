@@ -2,7 +2,7 @@ import { onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { i18n } from '@/i18n'
 
 // 自动刷新保留上次成功数据；卸载后取消请求，避免过期响应覆盖新页面。
-export function useResource<T>(loader: (signal: AbortSignal) => Promise<T>, interval = 0) {
+export function useResource<T>(loader: (signal: AbortSignal) => Promise<T>, interval = 0, immediate = false) {
   const data = shallowRef<T>()
   const loading = ref(true)
   const refreshing = ref(false)
@@ -64,8 +64,12 @@ export function useResource<T>(loader: (signal: AbortSignal) => Promise<T>, inte
       }
     }
   }
-  onMounted(() => {
+  if (immediate) {
+    // 允许在 setup 阶段立即发出首屏请求，减少等待组件挂载的空闲时间。
     void refresh()
+  }
+  onMounted(() => {
+    if (!immediate) void refresh()
     if (interval) document.addEventListener('visibilitychange', visibilityChanged)
   })
   onBeforeUnmount(() => {

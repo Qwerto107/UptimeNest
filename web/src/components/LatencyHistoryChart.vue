@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useResizeObserver } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import type { HeartbeatPoint, LatencyBucket, LatencyHistory } from '@/types'
@@ -19,8 +19,21 @@ const top = 8
 const bottom = 80
 const inset = 6
 
+let plotLeft: number | null = null
+let hoverFrame = 0
+let pendingClientX = 0
+
+function refreshPlotBounds() {
+  if (!plot.value) {
+    plotLeft = null
+    return
+  }
+  plotLeft = plot.value.getBoundingClientRect().left
+}
+
 useResizeObserver(plot, ([entry]) => {
   if (entry && entry.contentRect.width > 0) width.value = entry.contentRect.width
+  plotLeft = null
 })
 watch(() => [props.beats, props.history], () => { activeIndex.value = undefined })
 
@@ -220,9 +233,11 @@ const selectedLabel = computed(() => {
   return t(`state.${point.beat.status}`)
 })
 
-function selectPoint(event: MouseEvent | PointerEvent) {
+function applyPointAt(clientX: number) {
   if (!plot.value || !chart.value.points.length) return
-  const x = event.clientX - plot.value.getBoundingClientRect().left
+  if (plotLeft === null) refreshPlotBounds()
+  if (plotLeft === null) return
+  const x = clientX - plotLeft
   // 根据真实时间位置二分定位，移动指针时不遍历全部历史记录。
   const points = chart.value.points
   let left = 0
@@ -235,6 +250,34 @@ function selectPoint(event: MouseEvent | PointerEvent) {
   if (left > 0 && Math.abs(points[left - 1]!.x - x) < Math.abs(points[left]!.x - x)) left--
   activeIndex.value = left
 }
+
+function handlePointerMove(event: PointerEvent) {
+  pendingClientX = event.clientX
+  // 合并同一帧内的指针移动，避免高频同步触发布局读取和 SVG 重绘。
+  if (hoverFrame) return
+  hoverFrame = requestAnimationFrame(() => {
+    hoverFrame = 0
+    applyPointAt(pendingClientX)
+  })
+}
+
+function selectPoint(event: MouseEvent | PointerEvent) {
+  refreshPlotBounds()
+  applyPointAt(event.clientX)
+}
+
+function clearSelection() {
+  if (hoverFrame) {
+    cancelAnimationFrame(hoverFrame)
+    hoverFrame = 0
+  }
+  plotLeft = null
+  activeIndex.value = undefined
+}
+
+onBeforeUnmount(() => {
+  if (hoverFrame) cancelAnimationFrame(hoverFrame)
+})
 function moveSelection(event: KeyboardEvent) {
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
   event.preventDefault()
@@ -271,7 +314,7 @@ function moveSelection(event: KeyboardEvent) {
       <div
         ref="plot" class="pulse-latency-plot" tabindex="0" role="group"
         :aria-label="t('status.latencyHistory')" :aria-describedby="helpId"
-        @pointermove="selectPoint" @click="selectPoint" @pointerleave="activeIndex = undefined"
+        @pointerenter="refreshPlotBounds" @pointermove="handlePointerMove" @click="selectPoint" @pointerleave="clearSelection"
         @focus="activeIndex = chart.points.length - 1" @blur="activeIndex = undefined" @keydown="moveSelection"
       >
         <svg :viewBox="`0 0 ${width} ${height}`" role="img" :aria-label="t('status.latencyChartSummary', { count: recordCount, start: formatTime(chart.start), end: formatTime(chart.end) })">

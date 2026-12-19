@@ -27,7 +27,7 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        experimentalMinChunkSize: 8192,
+        // 不设置过大的最小分块合并阈值，避免把后台组件和下拉框合并进公开状态页分块。
         manualChunks(id) {
           if (!id.includes("node_modules")) return;
           if (id.includes("reka-ui") || id.includes("@floating-ui")) return "vendor-ui";

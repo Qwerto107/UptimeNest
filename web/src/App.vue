@@ -4,7 +4,6 @@ import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { CheckCircle2, AlertCircle, X } from 'lucide-vue-next'
 import { feedback, notify } from '@/composables/useFeedback'
-import { Button } from '@/components/ui/button'
 import { loadBootstrap, siteName } from '@/composables/useApp'
 import { clearSessionCache } from '@/router'
 const router = useRouter()
@@ -37,9 +36,14 @@ onBeforeUnmount(() => window.removeEventListener('session-expired', expired))
       <AlertCircle v-if="feedback.error" class="size-5 shrink-0" />
       <CheckCircle2 v-else class="size-5 shrink-0" />
       <p>{{ feedback.text }}</p>
-      <Button variant="ghost" size="icon" :aria-label="t('common.close')" @click="feedback = null">
+      <button
+        type="button"
+        class="ui-button ui-btn ui-btn-ghost ui-btn-icon"
+        :aria-label="t('common.close')"
+        @click="feedback = null"
+      >
         <X />
-      </Button>
+      </button>
     </div>
   </Transition>
 </template>

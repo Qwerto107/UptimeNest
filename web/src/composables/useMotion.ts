@@ -1,11 +1,11 @@
 import { onScopeDispose, watch } from 'vue'
-import { usePreferredReducedMotion } from '@vueuse/core'
+import { useSharedReducedMotion } from '@/composables/useBrowserState'
 
 export const motionEase = 'cubic-bezier(.2,.7,.2,1)'
 
 // 单次动效集中处理取消与减少动态效果，组件卸载后不遗留动画。
 export function useMotion() {
-  const reducedMotion = usePreferredReducedMotion()
+  const reducedMotion = useSharedReducedMotion()
   const active = new Set<Animation>()
   const elements = new WeakMap<Element, Animation>()
   function cancelAll() {
