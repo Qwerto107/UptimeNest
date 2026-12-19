@@ -44,7 +44,7 @@ Normal public `summary.heartbeats` contain only `time`, `status`, and `latency`.
 
 Admin summary heartbeats also use compact reads, retaining IDs, monitor IDs, timestamps, status, and latency; latest and failed records retain full extra fields. `summary.latest` and the separate heartbeat history API still return complete records.
 
-Internally, public panels round `heartbeatCount` up to 30, 60, 90, 180, 360, 720, or 1000 to share queries, then trim responses to the requested count. Bootstrap and panels return content-based `ETag` headers and support `If-None-Match` / 304. See [Reverse proxies](deployment_en.md#https-and-reverse-proxies) for public limits and cache headers.
+Internally, public panels round `heartbeatCount` up to 30, 60, 90, 160, 180, 360, 720, or 1000 to share queries; if a larger bucket is already cached for the same panel and version, it is reused and trimmed to the requested count. Bootstrap and panels return `Cache-Control: no-cache`, `Vary: Accept-Encoding`, and content-based `ETag` headers, supporting `If-None-Match` / 304. See [Reverse proxies](deployment_en.md#https-and-reverse-proxies) for public limits and cache headers.
 
 ## Administrator account
 
@@ -64,7 +64,7 @@ The setup token appears only in startup logs while the database has no administr
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/admin/monitors` | Display fields and live statistics, without protocol/alert configuration |
+| GET | `/api/admin/monitors` | Display fields and live statistics, without protocol/alert configuration; supports `?summary=0` to skip heartbeat summaries |
 | GET | `/api/admin/monitors/:id` | One monitor's display fields and live statistics |
 | GET | `/api/admin/monitors/:id/config` | Full configuration structure on demand, with secrets redacted |
 | POST | `/api/admin/monitors` | Create a monitor; returns 201 |
@@ -76,6 +76,8 @@ The setup token appears only in startup logs while the database has no administr
 | DELETE | `/api/admin/monitors/:id/heartbeats` | Clear this monitor's heartbeats; returns deleted count |
 | GET | `/api/admin/monitors/:id/logs` | Logs, newest first |
 | DELETE | `/api/admin/monitors/:id/logs` | Clear this monitor's logs; returns deleted count |
+
+Passing `?summary=0` to `GET /api/admin/monitors` skips heartbeat summary computation and returns monitor display fields with an empty `summary.heartbeats` array (`status` is `unknown` for enabled monitors and `paused` for disabled ones), for lightweight lists such as the panel editor.
 
 Configuration reads and create/update responses return empty strings for secrets, with a read-only `configured` array identifying stored fields: `http.auth.password`, `http.auth.clientSecret`, `http.auth.clientKey`, `http.headers`, `http.body`, `websocket.headers`, and `grpc.metadata`.
 

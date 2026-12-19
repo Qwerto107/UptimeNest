@@ -44,7 +44,7 @@
 
 后台监控汇总的 `summary.heartbeats` 也采用精简读取，保留 ID、监控 ID、时间、状态和延迟；最新及故障记录保留完整附加字段。`summary.latest` 与独立心跳历史接口继续返回完整记录。
 
-公开面板内部将 `heartbeatCount` 向上归入 30、60、90、180、360、720、1000 档位，共享同档查询结果；响应仍裁剪至请求条数。bootstrap 和面板返回基于实际响应内容的 `ETag`，支持 `If-None-Match` 和 304。公开接口限流及缓存响应头见 [反向代理说明](deployment.md#https-与反向代理)。
+公开面板内部将 `heartbeatCount` 向上归入 30、60、90、160、180、360、720、1000 档位，共享同档查询结果；同面板同版本已缓存更大档位时直接复用并裁剪至请求条数。bootstrap 和面板返回 `Cache-Control: no-cache`、`Vary: Accept-Encoding` 以及基于实际响应内容的 `ETag`，支持 `If-None-Match` 和 304。公开接口限流及缓存响应头见 [反向代理说明](deployment.md#https-与反向代理)。
 
 ## 管理员账户
 
@@ -64,7 +64,7 @@
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/admin/monitors` | 监控展示字段与实时统计，不包含协议和告警配置 |
+| GET | `/api/admin/monitors` | 监控展示字段与实时统计，不包含协议和告警配置；支持 `?summary=0` 跳过心跳汇总 |
 | GET | `/api/admin/monitors/:id` | 单项展示字段与实时统计 |
 | GET | `/api/admin/monitors/:id/config` | 按需读取完整配置结构，敏感字段脱敏 |
 | POST | `/api/admin/monitors` | 创建监控，返回 201 |
@@ -76,6 +76,8 @@
 | DELETE | `/api/admin/monitors/:id/heartbeats` | 清空该项心跳，返回删除数量 |
 | GET | `/api/admin/monitors/:id/logs` | 查询日志，最新优先 |
 | DELETE | `/api/admin/monitors/:id/logs` | 清空该项日志，返回删除数量 |
+
+`GET /api/admin/monitors` 传入 `?summary=0` 时跳过心跳汇总计算，直接返回监控展示字段和空的 `summary.heartbeats`（启用项状态为 `unknown`，停用项为 `paused`），供面板编辑等轻量列表场景使用。
 
 配置读取及创建、更新响应中的敏感字段均为空字符串，通过只读 `configured` 数组标记已配置项：`http.auth.password`、`http.auth.clientSecret`、`http.auth.clientKey`、`http.headers`、`http.body`、`websocket.headers`、`grpc.metadata`。
 

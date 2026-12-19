@@ -6,11 +6,18 @@
 
 ## 未发布
 
+- 数据库结构升级为版本 8：合并心跳索引为单一覆盖索引 `heartbeats_cover`，新增待发通知部分索引 `notification_active` 与 5 分钟汇总表 `heartbeat_rollups`（升级时回填近 48 小时数据，近 24 小时统计优先读取汇总表）。SQLite 读池上限提高至 8，改用 `synchronous=NORMAL`，并配置 32 MiB 缓存、`temp_store=MEMORY`、64 MiB `journal_size_limit` 与 `PRAGMA optimize`。
+- 通知认领与告警定时检查先通过只读连接池预检，队列空闲或状态未变化时不再占用 SQLite 写锁。多监控同时启动时在最长 60 秒窗口内分散首次探测，启动后的自动历史清理延后 30 秒执行；管理端监控列表支持 `?summary=0`，面板编辑等场景可跳过心跳汇总查询。
+- 公开面板缓存改为 10 秒软刷新、60 秒过期的异步刷新策略（SWR），启动时异步预热默认面板，支持同面板大档位内存复用并直接返回预压缩 gzip 响应；公开接口返回 `Cache-Control: no-cache` 和 `Vary: Accept-Encoding`，`/api/health` 改用只读连接池检查数据库。
+- SPA 首页 HTML 内联 `#uptimenest-bootstrap` 引导数据，减少首屏串行往返；状态页首屏心跳条数上限收紧为 160（对齐 `60`、`90`、`160` 档位），预加载本地字体并缓存 30 天，拆分公开页与后台样式及语言资源，按需加载展开后的延迟图表与连接详情。
+- HTTP/3 自动模式（`auto`）按目标缓存 QUIC 建连失败结果 15 分钟后再重试，避免对不支持 HTTP/3 的站点反复等待 UDP 超时；手动 `http3` 模式行为不变。
+
 ## v0.6.6 · 2026-12-04
 
-- **后端安全加固**：为所有探针与通知渠道接入出站 IP 安全校验（默认拦截云元数据/链路本地地址，支持 `UPTIMENEST_BLOCK_PRIVATE_TARGETS=true` 拦截私网与环回地址）；修补监控与通知渠道目标或代理变更时的凭据继承外带风险；新密码强制至少 8 位字符，HTTPS/可信代理自动启用 Cookie `Secure`，补充 `Sec-Fetch-Site` 与 `Referer` 校验、URL 错误查询参数脱敏、Webhook JSON 模板深度限制及容器 `tmpfs` 加固。
-- **后端性能优化**：新增 HTTP Gzip 响应压缩；`ClearHistory` 改为分批删除避免阻塞 SQLite 写锁；`LatencyHistory` 改用线性期望时间快速选择计算精确 P95；缓存公开面板/bootstrap ETag、内嵌静态资源 ETag、可信代理 CIDR 与 OAuth2 访问令牌；通知队列并发投递并复用 HTTP 连接池，消除 `SavePanel` N+1 查询。
-- **前端安全与性能**：状态变更请求统一附带 `X-Requested-With` 头，提交或关闭编辑器时立即清空内存中的敏感凭据，补全外链 `rel="noopener noreferrer"` 与 `slug` 编码；抽离状态页刷新倒计时子组件消除每秒全页重渲染，按需加载分页下拉，合并延迟图 SVG 包络路径，移除未使用 `tw-animate-css` 并优化 Vite 分包与后台轮询/路由鉴权缓存。
+- 探测与通知请求统一校验实际拨号的目标 IP，默认拦截链路本地与云元数据地址，可通过 `UPTIMENEST_BLOCK_PRIVATE_TARGETS=true` 进一步拦截私网与环回地址。修改监控目标或通知渠道地址、代理时不再继承旧凭据；探针 URL 错误写入记录前会清除查询参数。
+- 新密码要求至少 8 位字符；HTTPS 连接或经可信代理转发的 HTTPS 请求自动为会话 Cookie 启用 `Secure`。写请求补充 `Sec-Fetch-Site`、`Referer` 校验并由前端附带 `X-Requested-With` 头；Webhook JSON 模板限制嵌套深度，容器 `/tmp` 收紧为 64 MiB 且禁用执行权限。
+- 后端新增 HTTP gzip 响应压缩，缓存公开面板、引导配置与内嵌静态资源的 ETag，以及可信代理 CIDR 和未过期的 OAuth2 访问令牌。清空历史改为分批删除，避免长时间占用 SQLite 写锁；延迟 P95 改用快速选择计算；通知队列支持并发发送并复用 HTTP 连接池，保存面板时批量校验监控是否存在。
+- 前端提交或关闭编辑器时立即清空内存中的敏感字段，外链补充 `rel="noopener noreferrer"` 并对面板路径编码。拆分状态页刷新倒计时组件，避免每秒重渲染整页；分页下拉按需加载，合并延迟图包络路径，移除未使用的 `tw-animate-css`，并减少后台轮询与路由会话校验的重复请求。
 
 ## v0.6.5 · 2026-11-26
 

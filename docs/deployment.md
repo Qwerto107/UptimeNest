@@ -42,7 +42,7 @@ docker compose ps
 docker compose logs uptimenest
 ```
 
-复制启动日志中的 `setup_token`，打开 <http://127.0.0.1:8090/admin>，填写初始化令牌并设置管理员密码。密码须非空、UTF-8 编码后最多 72 字节，不强制最短长度或复杂度。没有预设用户名或通用初始密码，也不从环境变量读取初始密码。初始化完成后再通过反向代理开放访问。
+复制启动日志中的 `setup_token`，打开 <http://127.0.0.1:8090/admin>，填写初始化令牌并设置管理员密码。密码至少 8 位字符，UTF-8 编码后最多 72 字节，不强制大小写、数字或特殊字符组合。没有预设用户名或通用初始密码，也不从环境变量读取初始密码。初始化完成后再通过反向代理开放访问。
 
 令牌仅在当前数据库没有管理员时输出，不通过 API 返回或写入数据库。未初始化时每次重启都会生成新令牌；创建管理员后失效，已有账户升级后直接登录。令牌可用于创建管理员，应限制启动日志的访问权限。
 
@@ -61,7 +61,7 @@ Compose 使用 `./data:/app/data` 绑定宿主机目录：
 | `/app/data/uptimenest.db` | SQLite 数据库，包含账户、监控、分组、面板、设置和历史 |
 | `/app/data/uptimenest.db-wal`、`-shm` | SQLite 运行时 WAL 与共享内存文件 |
 | `/app/data/secret.key` | 自动生成的配置加密密钥，SQLite 与 PostgreSQL 部署均须持久化 |
-| `/tmp` | 临时目录，Compose 使用上限 1 GiB 的 tmpfs |
+| `/tmp` | 临时目录，Compose 使用上限 64 MiB 且禁用执行权限的 tmpfs |
 
 容器以非 root 用户运行，根文件系统只读，`/app/data` 和 `/tmp` 可写。tmpfs 按实际写入占用内存，上限不等于预分配量。SQLite 放在本机磁盘，不让多个应用实例共用该数据库执行监控。
 
@@ -77,8 +77,9 @@ Compose 读取运行目录的 `.env`，将 Compose 中声明的参数传入容�
 | `UPTIMENEST_DB_TYPE` | `sqlite` | `sqlite` 或 `postgres` |
 | `UPTIMENEST_DB_DSN` | `data/uptimenest.db` | SQLite 路径或 PostgreSQL 连接串 |
 | `UPTIMENEST_WEB_DIR` | 空 | 使用内嵌页面；未内嵌源码运行回退到 `web/dist`，可指定外置目录 |
-| `UPTIMENEST_COOKIE_SECURE` | `false` | HTTPS 对外访问时设为 `true`，使登录 Cookie 仅通过 HTTPS 传输 |
+| `UPTIMENEST_COOKIE_SECURE` | `false` | 强制登录 Cookie 仅通过 HTTPS 传输；HTTPS 连接或经可信代理转发的 HTTPS 请求也会自动启用 |
 | `UPTIMENEST_SECRET_KEY_FILE` | `data/secret.key` | 配置加密密钥文件；首次自动生成，Compose 默认为 `/app/data/secret.key` |
+| `UPTIMENEST_BLOCK_PRIVATE_TARGETS` | `false` | 设为 `true` 时，在默认拦截链路本地与云元数据地址之外，同时拦截私网与环回目标 IP |
 
 Compose 的数据库路径默认为 `/app/data/uptimenest.db`。镜像地址和宿主机端口直接修改 Compose；监听地址和外置前端目录如需更改，也需同步调整 Compose 的参数及挂载。
 
@@ -101,7 +102,7 @@ Compose 的数据库路径默认为 `/app/data/uptimenest.db`。镜像地址和�
 
 ### SQLite
 
-默认即可使用，无需部署独立数据库服务。SQLite 开启 WAL、外键和繁忙等待，使用 1 个写连接与最多 4 个只读连接。连接重建时自动应用连接配置，保留默认的 `synchronous=FULL`。
+默认即可使用，无需部署独立数据库服务。SQLite 开启 WAL、外键和繁忙等待，使用 1 个写连接与最多 8 个只读连接。连接重建时自动应用 `synchronous=NORMAL`、32 MiB 缓存和内存临时存储等配置，写连接限制 WAL 日志上限为 64 MiB。
 
 可以修改 `UPTIMENEST_DB_DSN`，但容器路径须位于可写挂载目录。不要通过删除数据库来清理历史；在后台设置保留期限或按项清空记录。
 
@@ -165,13 +166,14 @@ server {
 
 应用只接受可信代理发送的转发头。从 `X-Forwarded-For` 右侧向左越过可信代理，取第一个不可信地址；未提供该头时使用有效的 `X-Real-IP`。列表留空或连接来源不可信时使用连接地址，同一代理后的客户端会共用额度。“当前 IP”显示实际识别结果，修改可信代理并保存后更新。
 
-应用返回以下缓存响应头，Nginx 应保留 `Cache-Control` 和 `ETag`，避免用统一的 `expires` 覆盖 API 策略。压缩由外层 Nginx 配置，应用不生成 gzip 或 Brotli 响应。
+应用内置 gzip 响应压缩，并返回以下缓存响应头。Nginx 应保留 `Cache-Control`、`ETag` 和 `Vary`，避免用统一的 `expires` 覆盖 API 策略；如需 Brotli 可在代理层补充。
 
 | 内容 | Cache-Control | 条件请求 |
 | --- | --- | --- |
 | `assets/` 中带内容哈希的文件 | `public, max-age=31536000, immutable` | ETag |
+| `fonts/` 中的 `.woff2` 字体文件 | `public, max-age=2592000` | ETag |
 | HTML 和其他未带哈希的静态文件 | `no-cache` | ETag |
-| 公开 bootstrap 与面板 JSON | `public, max-age=0, must-revalidate` | ETag，相同内容返回 304 |
+| 公开 bootstrap 与面板 JSON | `no-cache` | ETag、`Vary: Accept-Encoding`，相同内容返回 304 |
 | 管理 API 和 API 错误响应 | `no-store` | 不启用公开响应缓存 |
 
 公开接口按 IP 限制请求，IPv6 按 `/64` 聚合：允许突发 120 次，每秒恢复 4 次额度。超限返回 429，并带 `Retry-After: 1`。
@@ -188,13 +190,13 @@ server {
 | Ping | 原生 IPv4/IPv6 ICMP；Compose 为 GID 65532 配置 `net.ipv4.ping_group_range`，不依赖系统命令或原始套接字权限 |
 | DNS | 默认使用容器的系统 DNS，也可在单项配置可达的 DNS 服务器 |
 
-容器中的本机地址不是宿主机或其他容器的本机地址。监控宿主机或内网服务时，按实际容器网络选择地址。
+容器中的本机地址不是宿主机或其他容器的本机地址。监控宿主机或内网服务时，按实际容器网络选择地址。出站连接默认拦截链路本地和云元数据地址；如需同时禁止探测或通知访问私网与环回地址，可设置 `UPTIMENEST_BLOCK_PRIVATE_TARGETS=true`。
 
 Compose 使用 `cap_drop: [ALL]` 和 `no-new-privileges:true`，通过 `net.ipv4.ping_group_range=65532 65532` 仅允许应用所属组创建 ICMP datagram socket。此设置不要求 `CAP_NET_RAW`，镜像也不再安装 SUID Ping。直接使用 `docker run` 时需配置同一 sysctl；改用其他运行用户时同步调整 GID。使用宿主机网络或运行环境不允许容器设置 sysctl 时，由管理员在对应网络命名空间配置组范围。
 
 Linux 与 macOS 使用无特权 ICMP socket，Windows 通过系统 ICMP API 发送；均不启动外部 `ping`。目标或防火墙禁止 ICMP 时，探测仍会失败。Linux 的组范围含义见 [内核文档](https://docs.kernel.org/networking/ip-sysctl.html#ping-group-range)。
 
-HTTP/3 优先模式仅在 QUIC 连接建立失败时回退。使用环境代理时，自动模式通过 TCP 协商 HTTP/2 或 HTTP/1.1，手动 HTTP/3 会提示不支持代理。指定连接 IP 的目标直接连接；需要环境代理时，在 Compose 中声明相应变量。
+HTTP/3 优先模式仅在 QUIC 连接建立失败时回退，并将该目标的失败结果缓存 15 分钟后再重试 QUIC。使用环境代理时，自动模式通过 TCP 协商 HTTP/2 或 HTTP/1.1，手动 HTTP/3 会提示不支持代理。指定连接 IP 的目标直接连接；需要环境代理时，在 Compose 中声明相应变量。
 
 ## 备份与恢复
 
@@ -220,6 +222,8 @@ docker compose start uptimenest
 3. 检查容器日志、健康状态、管理员登录、监控检测及公开状态页。
 
 程序启动时自动执行版本化迁移。结构迁移后回退，应同时恢复升级前的数据快照。当前只运行单个监控实例，流水线不会自动更新服务器部署。
+
+数据库结构版本 8 将心跳索引合并为单一覆盖索引，新增待发通知部分索引与 5 分钟心跳汇总表（首次迁移自动回填近 48 小时记录）。历史数据较多时首次启动迁移可能需要数秒，升级前建议先备份。
 
 数据库结构版本 7 增加监控的待删除状态。删除监控后，程序在后台分批清理心跳和日志。服务重启后，未完成的清理会继续执行。
 

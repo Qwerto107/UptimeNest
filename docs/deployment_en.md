@@ -42,7 +42,7 @@ docker compose ps
 docker compose logs uptimenest
 ```
 
-Copy `setup_token` from the startup log, open <http://127.0.0.1:8090/admin>, and enter the token to set the administrator password. Passwords must be nonempty and at most 72 UTF-8 bytes; no minimum length or complexity rules are enforced. There is no preset username or shared initial password, and no initial password is read from environment variables. Complete setup before exposing the application through a reverse proxy.
+Copy `setup_token` from the startup log, open <http://127.0.0.1:8090/admin>, and enter the token to set the administrator password. Passwords must be at least 8 characters and at most 72 UTF-8 bytes; no character-class complexity rules are enforced. There is no preset username or shared initial password, and no initial password is read from environment variables. Complete setup before exposing the application through a reverse proxy.
 
 The token is printed only when the current database has no administrator. It is neither returned by the API nor stored in the database. Each restart before setup generates a new token; creating the administrator invalidates it. Existing accounts can log in after upgrading. Restrict access to startup logs because the token allows administrator creation.
 
@@ -61,7 +61,7 @@ Compose bind-mounts `./data:/app/data`:
 | `/app/data/uptimenest.db` | SQLite database: accounts, monitors, groups, panels, settings, and history |
 | `/app/data/uptimenest.db-wal`, `-shm` | SQLite runtime WAL and shared memory files |
 | `/app/data/secret.key` | Automatically generated configuration encryption key; persist it with either SQLite or PostgreSQL |
-| `/tmp` | Temporary directory; Compose uses tmpfs with a 1 GiB limit |
+| `/tmp` | Temporary directory; Compose uses a 64 MiB `noexec` tmpfs |
 
 The container runs as a non-root user with a read-only root filesystem; `/app/data` and `/tmp` are writable. tmpfs consumes memory as data is written; its limit is not a reservation. Keep SQLite on local disk and do not share it among multiple monitoring instances.
 
@@ -77,8 +77,9 @@ Compose reads `.env` in the working directory and passes variables declared in t
 | `UPTIMENEST_DB_TYPE` | `sqlite` | `sqlite` or `postgres` |
 | `UPTIMENEST_DB_DSN` | `data/uptimenest.db` | SQLite path or PostgreSQL connection string |
 | `UPTIMENEST_WEB_DIR` | Empty | Use embedded pages; source runs without embedded assets fall back to `web/dist`; may specify an external directory |
-| `UPTIMENEST_COOKIE_SECURE` | `false` | Set to `true` for HTTPS access so login cookies are sent only over HTTPS |
+| `UPTIMENEST_COOKIE_SECURE` | `false` | Always require HTTPS for login cookies; HTTPS connections and HTTPS requests forwarded by trusted proxies also enable `Secure` automatically |
 | `UPTIMENEST_SECRET_KEY_FILE` | `data/secret.key` | Configuration encryption key file, generated on first use; Compose defaults to `/app/data/secret.key` |
+| `UPTIMENEST_BLOCK_PRIVATE_TARGETS` | `false` | Set to `true` to block private and loopback target IPs in addition to the always-blocked link-local and cloud metadata ranges |
 
 Compose defaults the database path to `/app/data/uptimenest.db`. Edit the image and host port directly in Compose. Changing the listen address or frontend directory also requires updating Compose environment settings and mounts.
 
@@ -101,7 +102,7 @@ The entry page can be the default status panel or admin interface. See [System s
 
 ### SQLite
 
-The default needs no separate database service. SQLite enables WAL, foreign keys, and busy waiting, using one write connection and up to four read-only connections. Connection settings are reapplied on reconnect; the default `synchronous=FULL` is retained.
+The default needs no separate database service. SQLite enables WAL, foreign keys, and busy waiting, using one write connection and up to eight read-only connections. Connection settings such as `synchronous=NORMAL`, a 32 MiB cache, and in-memory temporary storage are reapplied on reconnect; the writer caps WAL journal size at 64 MiB.
 
 You may change `UPTIMENEST_DB_DSN`, but container paths must be in a writable mount. Use retention settings or per-monitor cleanup to remove history rather than deleting the database.
 
@@ -165,13 +166,14 @@ Under System settings → Access security, enter the proxy source IPs or CIDRs a
 
 Forwarded headers are accepted only from trusted connections. The application scans `X-Forwarded-For` from right to left, skips trusted proxies, and selects the first untrusted address. Without that header, it uses a valid `X-Real-IP`. If the list is empty or the connection is untrusted, it uses the connection address, so clients behind the same proxy share limits. Current IP shows the resolved result and updates after saving trusted proxies.
 
-Preserve the following `Cache-Control` and `ETag` headers in Nginx; a blanket `expires` rule would override API policies. Configure compression in Nginx; the application does not generate gzip or Brotli responses.
+The application compresses responses with gzip and sets the following cache headers. Preserve `Cache-Control`, `ETag`, and `Vary` in Nginx; a blanket `expires` rule would override API policies. Configure Brotli in Nginx if needed.
 
 | Content | Cache-Control | Conditional requests |
 | --- | --- | --- |
 | Content-hashed files in `assets/` | `public, max-age=31536000, immutable` | ETag |
+| `.woff2` font files in `fonts/` | `public, max-age=2592000` | ETag |
 | HTML and other static files without content hashes | `no-cache` | ETag |
-| Public bootstrap and panel JSON | `public, max-age=0, must-revalidate` | ETag; identical content returns 304 |
+| Public bootstrap and panel JSON | `no-cache` | ETag, `Vary: Accept-Encoding`; identical content returns 304 |
 | Admin APIs and API errors | `no-store` | No public response caching |
 
 Public endpoints are rate-limited by IP, aggregating IPv6 by `/64`: bursts of 120 requests, refilling four tokens per second. Exceeding the limit returns 429 with `Retry-After: 1`.
@@ -188,13 +190,13 @@ Public endpoints are rate-limited by IP, aggregating IPv6 by `/64`: bursts of 12
 | Ping | Native IPv4/IPv6 ICMP; Compose configures `net.ipv4.ping_group_range` for GID 65532, without system commands or raw socket privileges |
 | DNS | Container system DNS by default, or a reachable server configured per monitor |
 
-Loopback inside the container refers to that container. Choose addresses appropriate to the container network when monitoring host or private services.
+Loopback inside the container refers to that container. Choose addresses appropriate to the container network when monitoring host or private services. Outbound connections always block link-local and cloud metadata addresses; set `UPTIMENEST_BLOCK_PRIVATE_TARGETS=true` to block private and loopback targets for probes and notifications as well.
 
 Compose uses `cap_drop: [ALL]` and `no-new-privileges:true`. `net.ipv4.ping_group_range=65532 65532` permits only the application's group to create ICMP datagram sockets. This does not require `CAP_NET_RAW`, and the image does not install SUID Ping. Set the same sysctl for `docker run`; adjust the GID when using a different runtime user. With host networking or runtimes that disallow this container sysctl, an administrator must configure the group range in the relevant network namespace.
 
 Linux and macOS use unprivileged ICMP sockets; Windows uses system ICMP APIs. None launches an external `ping`. Checks still fail if targets or firewalls block ICMP. See the Linux [kernel documentation](https://docs.kernel.org/networking/ip-sysctl.html#ping-group-range) for group range semantics.
 
-HTTP/3 preferred mode falls back only when QUIC connection establishment fails. With an environment proxy, automatic mode negotiates HTTP/2 or HTTP/1.1 over TCP; explicit HTTP/3 reports that proxies are unsupported. Targets with a connection IP override connect directly. Declare proxy environment variables in Compose if needed.
+HTTP/3 preferred mode falls back only when QUIC connection establishment fails, and caches per-target failures for 15 minutes before retrying QUIC. With an environment proxy, automatic mode negotiates HTTP/2 or HTTP/1.1 over TCP; explicit HTTP/3 reports that proxies are unsupported. Targets with a connection IP override connect directly. Declare proxy environment variables in Compose if needed.
 
 ## Backup and restore
 
@@ -220,6 +222,8 @@ Restore into a separate directory or instance, and verify login, monitor count, 
 3. Check container logs, health, administrator login, monitor checks, and public status pages.
 
 Startup automatically applies versioned migrations. Rollback after a schema change requires restoring the pre-upgrade data snapshot as well. Run one monitoring instance; the pipeline does not update server deployments automatically.
+
+Schema version 8 consolidates heartbeat indexes into a single covering index, adds a partial index for active notification deliveries, and creates a 5-minute heartbeat rollup table (backfilled for the last 48 hours on migration). Initial startup migration can take a few seconds on large histories, so back up before upgrading.
 
 Schema version 7 records pending monitor deletions. After you delete a monitor, the application purges its heartbeats and logs in batches. Cleanup resumes after a restart.
 

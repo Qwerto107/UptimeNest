@@ -150,7 +150,7 @@ Custom Host is supported; Content-Length, Transfer-Encoding, and Trailer are sys
 | OAuth2 | Token URL, Client ID, Client Secret, optional Scope; client credentials flow |
 | mTLS | PEM client certificate and unencrypted private key, optional additional server CA |
 
-OAuth2 fetches a token for every check within the check timeout. mTLS retains system trust and server certificate verification and rejects cross-origin redirects. Credentials are stored in the configuration database; public APIs and heartbeat records do not contain these request settings.
+OAuth2 reuses unexpired cached access tokens (fetching a new token when near expiry or without an expiry time), within the check timeout. mTLS retains system trust and server certificate verification and rejects cross-origin redirects. Credentials are stored in the configuration database; public APIs and heartbeat records do not contain these request settings.
 
 ## Connection details and statistics
 
@@ -314,6 +314,6 @@ Expired history is cleaned at startup and hourly, or manually. Save retention ch
 
 ## Account settings
 
-Enter the current and new passwords under Account settings. Passwords must be nonempty and at most 72 UTF-8 bytes, without mandatory case, digit, or special-character combinations.
+Enter the current and new passwords under Account settings. New passwords must be at least 8 characters and at most 72 UTF-8 bytes, without mandatory case, digit, or special-character combinations.
 
 Sessions last seven days. Changing the password revokes other sessions. HTTPS cookies are controlled by deployment environment variables; see [Startup parameters](deployment_en.md#startup-parameters).
