@@ -13,6 +13,7 @@
 - Switch the public panel cache to stale-while-revalidate (10s soft refresh, 60s hard expiry), pre-warm the default panel asynchronously on startup, reuse larger cached buckets in memory for smaller requests on the same panel version, and serve pre-compressed gzip responses directly. Public endpoints now return `Cache-Control: no-cache` and `Vary: Accept-Encoding`, and `/api/health` checks the database through the read pool.
 - Inline `#uptimenest-bootstrap` JSON into the SPA `index.html` response to cut serial round-trips on first load. Cap the status page's initial heartbeat count at 160 (aligned to the `60`, `90`, and `160` buckets), preload local fonts with 30-day caching, split public and admin styles and locale bundles, and lazy-load expanded latency charts and connection details.
 - Cache per-target QUIC handshake failures for 15 minutes in HTTP/3 automatic mode (`auto`) before retrying QUIC so non-HTTP/3 hosts do not wait on repeated UDP timeouts. Explicit `http3` mode is unchanged.
+- Upgrade Go to 1.27.5 and update `golang.org/x/net`, `golang.org/x/crypto`, `vite`, and `vue-i18n` to address `govulncheck` and npm dependency security advisories.
 
 ## v0.6.6 · 2026-12-04
 

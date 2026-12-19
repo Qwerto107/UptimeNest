@@ -13,6 +13,7 @@
 - 公开面板缓存改为 10 秒软刷新、60 秒过期的异步刷新策略（SWR），启动时异步预热默认面板，支持同面板大档位内存复用并直接返回预压缩 gzip 响应；公开接口返回 `Cache-Control: no-cache` 和 `Vary: Accept-Encoding`，`/api/health` 改用只读连接池检查数据库。
 - SPA 首页 HTML 内联 `#uptimenest-bootstrap` 引导数据，减少首屏串行往返；状态页首屏心跳条数上限收紧为 160（对齐 `60`、`90`、`160` 档位），预加载本地字体并缓存 30 天，拆分公开页与后台样式及语言资源，按需加载展开后的延迟图表与连接详情。
 - HTTP/3 自动模式（`auto`）按目标缓存 QUIC 建连失败结果 15 分钟后再重试，避免对不支持 HTTP/3 的站点反复等待 UDP 超时；手动 `http3` 模式行为不变。
+- 升级 Go 至 1.27.5，并更新 `golang.org/x/net`、`golang.org/x/crypto`、`vite` 与 `vue-i18n`，修复 `govulncheck` 和 npm 依赖安全告警。
 
 ## v0.6.6 · 2026-12-04
 
