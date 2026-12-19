@@ -258,7 +258,22 @@ func (s *Store) evaluateAlerts(ctx context.Context, tx *sql.Tx, m model.Monitor,
 }
 
 func (s *Store) evaluateAlertRules(ctx context.Context, tx *sql.Tx, m model.Monitor, h model.Heartbeat, timerOnly bool) error {
-	for kind, rule := range alertRules(m) {
+	if m.Alerts == nil || (!m.Alerts.Service.Enabled && !m.Alerts.Certificate.Enabled) {
+		return nil
+	}
+	serviceRule := m.Alerts.Service
+	if serviceRule.FailureThreshold == 0 {
+		serviceRule.FailureThreshold = 1
+	}
+	rules := [2]struct {
+		kind string
+		rule model.AlertRule
+	}{
+		{"service", serviceRule},
+		{"certificate", m.Alerts.Certificate},
+	}
+	for _, entry := range rules {
+		kind, rule := entry.kind, entry.rule
 		if !rule.Enabled {
 			continue
 		}
@@ -378,7 +393,79 @@ func (s *Store) EvaluateAlertTimers(ctx context.Context) error {
 	return nil
 }
 
+// readAlertStateReadOnly 供只读预检使用，避免无变更的定时检查获取写事务锁。
+func (s *Store) readAlertStateReadOnly(ctx context.Context, id int64, kind string) (alertState, error) {
+	var state alertState
+	var data string
+	err := s.readDB.QueryRowContext(ctx, s.Q("SELECT data FROM alert_states WHERE monitor_id=? AND kind=?"), id, kind).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return state, nil
+	}
+	if err == nil {
+		err = s.openJSON(secretDomain("alert_states", id)+"/"+kind, data, &state)
+	}
+	return state, err
+}
+
+// alertTimerNeedsWrite 在只读连接上判断是否需要触发提醒或状态更新，无变化时跳过写事务。
+func (s *Store) alertTimerNeedsWrite(ctx context.Context, m model.Monitor, now int64) (bool, error) {
+	var status string
+	err := s.readDB.QueryRowContext(ctx, s.Q("SELECT status FROM heartbeats WHERE monitor_id=? ORDER BY time DESC,id DESC LIMIT 1"), m.ID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	serviceRule := m.Alerts.Service
+	if serviceRule.FailureThreshold == 0 {
+		serviceRule.FailureThreshold = 1
+	}
+	rules := [2]struct {
+		kind string
+		rule model.AlertRule
+	}{
+		{"service", serviceRule},
+		{"certificate", m.Alerts.Certificate},
+	}
+	for _, entry := range rules {
+		kind, rule := entry.kind, entry.rule
+		if !rule.Enabled {
+			continue
+		}
+		state, err := s.readAlertStateReadOnly(ctx, m.ID, kind)
+		if err != nil {
+			return false, err
+		}
+		if state.Config != alertConfig(m, rule) {
+			continue
+		}
+		active := status == "down"
+		expired := false
+		nextExpired := false
+		if kind == "service" {
+			active = active && state.FailureCount >= rule.FailureThreshold
+		} else {
+			active = state.CertExpiry > 0 && state.CertExpiry-now <= int64(rule.Days)*86400000
+			nextExpired = active && state.CertExpiry <= now
+			expired = nextExpired && !state.Expired
+		}
+		first := active && !state.Active
+		repeat := active && rule.RepeatMinutes > 0 && now-state.LastQueued >= int64(rule.RepeatMinutes)*60000
+		recovery := !active && state.Active && rule.Recovery
+		if first || expired || repeat || recovery || state.Active != active || state.Expired != nextExpired {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *Store) evaluateAlertTimer(ctx context.Context, m model.Monitor) error {
+	now := time.Now().UnixMilli()
+	needsWrite, err := s.alertTimerNeedsWrite(ctx, m, now)
+	if err != nil || !needsWrite {
+		return err
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -423,6 +510,14 @@ func (s *Store) evaluateAlertTimer(ctx context.Context, m model.Monitor) error {
 
 // ClaimNotification 使用租约恢复意外退出中的任务；同一监控/渠道严格按入队顺序发送。
 func (s *Store) ClaimNotification(ctx context.Context, now int64) (*model.NotificationDelivery, error) {
+	// 先在只读池通过部分索引判断是否存在到期任务，队列空闲时避免每秒申请写锁。
+	var hasDue bool
+	if err := s.readDB.QueryRowContext(ctx, s.Q("SELECT EXISTS(SELECT 1 FROM notification_deliveries WHERE status IN ('pending','sending') AND next_attempt<=?)"), now).Scan(&hasDue); err != nil {
+		return nil, err
+	}
+	if !hasDue {
+		return nil, nil
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -560,7 +655,8 @@ func (s *Store) QueueNotificationTest(ctx context.Context, channelID int64, even
 
 func (s *Store) cleanupNotifications(ctx context.Context, cutoff int64) error {
 	for {
-		result, err := s.DB.ExecContext(ctx, s.Q("DELETE FROM notification_deliveries WHERE id IN (SELECT id FROM notification_deliveries WHERE created<? AND status IN ('sent','failed','cancelled') ORDER BY created,id LIMIT 500)"), cutoff)
+		// 使用 NOT IN 避开状态索引干扰，让查询沿 notification_created 顺序执行且免于临时排序。
+		result, err := s.DB.ExecContext(ctx, s.Q("DELETE FROM notification_deliveries WHERE id IN (SELECT id FROM notification_deliveries WHERE created<? AND status NOT IN ('pending','sending') ORDER BY created,id LIMIT 500)"), cutoff)
 		if err != nil {
 			return err
 		}
@@ -570,6 +666,12 @@ func (s *Store) cleanupNotifications(ctx context.Context, cutoff int64) error {
 		}
 		if n < 500 {
 			return nil
+		}
+		// 批次间短暂让出写锁，避免大量旧通知清理阻塞心跳写入。
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Millisecond):
 		}
 	}
 }

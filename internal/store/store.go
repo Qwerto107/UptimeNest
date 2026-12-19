@@ -96,6 +96,13 @@ func Open(ctx context.Context, dialect, dsn string, keyFiles ...string) (*Store,
 	if err == nil {
 		err = s.migrateMonitorDeletion(ctx)
 	}
+	if err == nil {
+		err = s.migratePerformance(ctx)
+	}
+	if err == nil && dialect == "sqlite" {
+		// 启动完成迁移后刷新 SQLite 统计信息，改善查询计划选择。
+		_, _ = s.DB.ExecContext(ctx, "PRAGMA optimize")
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -108,7 +115,8 @@ func Open(ctx context.Context, dialect, dsn string, keyFiles ...string) (*Store,
 			s.readDB, err = sql.Open(driver, readerDSN)
 		}
 		if err == nil {
-			s.readDB.SetMaxOpenConns(4)
+			// 适当放宽读连接上限，避免管理端大范围延迟查询占满公开读池。
+			s.readDB.SetMaxOpenConns(8)
 			s.readDB.SetMaxIdleConns(4)
 			err = s.readDB.PingContext(ctx)
 		}
@@ -168,7 +176,7 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_version").Scan(&version); err != nil {
 		return err
 	}
-	if version > 7 {
+	if version > 8 {
 		return errors.New("数据库版本高于当前程序支持的版本")
 	}
 	if version == 0 {
@@ -217,12 +225,74 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	if version < 4 {
-		if _, err = tx.ExecContext(ctx, "CREATE INDEX heartbeats_summary ON heartbeats(monitor_id,time,status,latency)"); err != nil {
+		if _, err = tx.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS heartbeats_summary ON heartbeats(monitor_id,time,status,latency)"); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO schema_version(version) VALUES(4)"); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+// migratePerformance 在版本 7 之后统一心跳覆盖索引、添加待发通知部分索引并初始化 5 分钟统计汇总表。
+func (s *Store) migratePerformance(ctx context.Context) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if s.dialect == "postgres" {
+		if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(78542169)"); err != nil {
+			return err
+		}
+	}
+	var migrated bool
+	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM schema_version WHERE version=8)").Scan(&migrated); err != nil || migrated {
+		return err
+	}
+	coverIndex := "CREATE INDEX IF NOT EXISTS heartbeats_cover ON heartbeats(monitor_id, time DESC, id DESC, status, latency)"
+	if s.dialect == "postgres" {
+		coverIndex = "CREATE INDEX IF NOT EXISTS heartbeats_cover ON heartbeats(monitor_id, time DESC, id DESC) INCLUDE (status, latency)"
+	}
+	queries := []string{
+		coverIndex,
+		"DROP INDEX IF EXISTS heartbeats_monitor_time",
+		"DROP INDEX IF EXISTS heartbeats_summary",
+		"CREATE INDEX IF NOT EXISTS notification_active ON notification_deliveries(status, next_attempt, id) WHERE status IN ('pending','sending')",
+		`CREATE TABLE IF NOT EXISTS heartbeat_rollups (
+			monitor_id BIGINT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+			bucket_start BIGINT NOT NULL,
+			total_count BIGINT NOT NULL,
+			up_count BIGINT NOT NULL,
+			latency_sum DOUBLE PRECISION NOT NULL,
+			latency_count BIGINT NOT NULL,
+			PRIMARY KEY(monitor_id, bucket_start)
+		)`,
+		"CREATE INDEX IF NOT EXISTS heartbeat_rollups_bucket ON heartbeat_rollups(bucket_start)",
+		"DELETE FROM heartbeat_rollups",
+	}
+	for _, q := range queries {
+		if _, err = tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	// 回填最近 48 小时的 5 分钟汇总桶，保障升级后 24 小时统计立即可用。
+	backfillStart := time.Now().Add(-48 * time.Hour).UnixMilli()
+	backfillQuery := `INSERT INTO heartbeat_rollups(monitor_id, bucket_start, total_count, up_count, latency_sum, latency_count)
+		SELECT monitor_id, (time / 300000) * 300000,
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN status='up' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status='up' THEN latency ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status='up' THEN 1 ELSE 0 END), 0)
+		FROM heartbeats
+		WHERE time>=?
+		GROUP BY monitor_id, (time / 300000) * 300000`
+	if _, err = tx.ExecContext(ctx, s.Q(backfillQuery), backfillStart); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT INTO schema_version(version) VALUES(8)"); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -806,8 +876,13 @@ func conflict(err error) error {
 
 // Cleanup 使用统一截止时间分批清理，批次间释放连接；中断后可再次执行。
 func (s *Store) Cleanup(ctx context.Context, days int) (map[string]int64, error) {
-	// 最后再次失效，避免并发读取把清理中间状态留在缓存中。
-	defer s.publicVersion.Add(1)
+	deletedPublic := false
+	// 仅在实际清理到公开相关历史后，于结束时统一失效一次缓存，避免每批 500 行反复冲刷缓存。
+	defer func() {
+		if deletedPublic {
+			s.publicVersion.Add(1)
+		}
+	}()
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
 	counts := map[string]int64{"heartbeats": 0, "logs": 0}
 	for _, item := range []struct{ table, id, time, key string }{
@@ -823,22 +898,16 @@ func (s *Store) Cleanup(ctx context.Context, days int) (map[string]int64, error)
 			query := "DELETE FROM " + item.table + " WHERE " + item.id + " IN (SELECT " + item.id + " FROM " + item.table + " WHERE " + item.time + "<? ORDER BY " + item.time + "," + item.id + " LIMIT 500)"
 			result, err := s.DB.ExecContext(ctx, s.Q(query), before)
 			if err != nil {
-				if item.key != "" {
-					s.publicVersion.Add(1)
-				}
 				return counts, err
 			}
 			n, err := result.RowsAffected()
 			if err != nil {
-				if item.key != "" {
-					s.publicVersion.Add(1)
-				}
 				return counts, err
 			}
 			if item.key != "" {
 				counts[item.key] += n
 				if n > 0 {
-					s.publicVersion.Add(1)
+					deletedPublic = true
 				}
 			}
 			if n < 500 {
@@ -859,8 +928,15 @@ func (s *Store) Cleanup(ctx context.Context, days int) (map[string]int64, error)
 			}
 		}
 	}
+	// 同步清理已过期的 5 分钟汇总桶，防止汇总表无限增长。
+	if _, err := s.DB.ExecContext(ctx, s.Q("DELETE FROM heartbeat_rollups WHERE bucket_start<?"), rollupBucketStart(cutoff)); err != nil {
+		return counts, err
+	}
 	if err := s.cleanupNotifications(ctx, cutoff); err != nil {
 		return counts, err
+	}
+	if s.dialect == "sqlite" {
+		_, _ = s.DB.ExecContext(ctx, "PRAGMA optimize")
 	}
 	return counts, nil
 }

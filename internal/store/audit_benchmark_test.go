@@ -49,6 +49,13 @@ func BenchmarkAuditQueries(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			// 同步构建 5 分钟汇总桶，与生产环境经 Append 写入后的表状态保持一致。
+			_, err = tx.ExecContext(ctx, `INSERT INTO heartbeat_rollups(monitor_id,bucket_start,total_count,up_count,latency_sum,latency_count)
+				SELECT monitor_id, (time / 300000) * 300000, COUNT(*), COUNT(*), SUM(latency), COUNT(*)
+				FROM heartbeats GROUP BY monitor_id, (time / 300000) * 300000`)
+			if err != nil {
+				b.Fatal(err)
+			}
 			if err = tx.Commit(); err != nil {
 				b.Fatal(err)
 			}

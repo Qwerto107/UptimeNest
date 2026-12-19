@@ -19,15 +19,27 @@ func (s *Store) LatencyHistory(ctx context.Context, id, start, end, availableSta
 	step := (end - start + bucketCount - 1) / bucketCount
 	buckets := make([]model.LatencyBucket, bucketCount)
 	sums := make([]float64, bucketCount)
-	values := []float64{}
-	// 同毫秒的记录进入相同时间段，无需按 ID 排序，可直接使用统计覆盖索引。
-	rows, err := s.readDB.QueryContext(ctx, s.Q("SELECT time,status,latency FROM heartbeats WHERE monitor_id=? AND time>=? AND time<=? ORDER BY time"), id, result.AvailableStart, end)
+	mins := make([]float64, bucketCount)
+	maxs := make([]float64, bucketCount)
+	avgs := make([]float64, bucketCount)
+	// 按时间跨度预估常规采样容量，减少大时间范围下 values 切片反复扩容与复制。
+	estimated := int((end - result.AvailableStart) / time.Minute.Milliseconds())
+	if estimated < 256 {
+		estimated = 256
+	}
+	if estimated > 16384 {
+		estimated = 16384
+	}
+	values := make([]float64, 0, estimated)
+	// 分桶统计与扫描顺序无关，省略 ORDER BY 以直接沿覆盖索引 heartbeats_cover 顺序扫描。
+	rows, err := s.readDB.QueryContext(ctx, s.Q("SELECT time,status,latency FROM heartbeats WHERE monitor_id=? AND time>=? AND time<=?"), id, result.AvailableStart, end)
 	if err != nil {
 		return result, err
 	}
 	defer rows.Close()
 	var sum float64
 	var maximum float64
+	nonEmpty := 0
 	for rows.Next() {
 		var at int64
 		var status string
@@ -38,6 +50,7 @@ func (s *Store) LatencyHistory(ctx context.Context, id, start, end, availableSta
 		index := min(int((at-start)/step), bucketCount-1)
 		bucket := &buckets[index]
 		if bucket.Count == 0 {
+			nonEmpty++
 			bucket.Start = max(start+int64(index)*step, result.AvailableStart)
 			bucket.End = min(start+int64(index+1)*step, end)
 		}
@@ -58,11 +71,17 @@ func (s *Store) LatencyHistory(ctx context.Context, id, start, end, availableSta
 		}
 		values = append(values, latency)
 		if bucket.Minimum == nil {
-			minimum, bucketMax := latency, latency
-			bucket.Minimum, bucket.Maximum = &minimum, &bucketMax
+			mins[index] = latency
+			maxs[index] = latency
+			bucket.Minimum = &mins[index]
+			bucket.Maximum = &maxs[index]
 		} else {
-			*bucket.Minimum = min(*bucket.Minimum, latency)
-			*bucket.Maximum = max(*bucket.Maximum, latency)
+			if latency < mins[index] {
+				mins[index] = latency
+			}
+			if latency > maxs[index] {
+				maxs[index] = latency
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -72,13 +91,16 @@ func (s *Store) LatencyHistory(ctx context.Context, id, start, end, availableSta
 	if err := rows.Close(); err != nil {
 		return result, err
 	}
+	if nonEmpty > 0 {
+		result.Buckets = make([]model.LatencyBucket, 0, nonEmpty)
+	}
 	for index, bucket := range buckets {
 		if bucket.Count == 0 {
 			continue
 		}
 		if bucket.Successes > 0 {
-			average := sums[index] / float64(bucket.Successes)
-			bucket.Average = &average
+			avgs[index] = sums[index] / float64(bucket.Successes)
+			bucket.Average = &avgs[index]
 		}
 		result.Buckets = append(result.Buckets, bucket)
 	}

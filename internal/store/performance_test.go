@@ -99,7 +99,7 @@ func TestSQLiteReadPoolAndConnectionPragmas(t *testing.T) {
 
 func checkSQLitePragmas(t *testing.T, conn *sql.Conn, queryOnly int) {
 	t.Helper()
-	for name, want := range map[string]int{"foreign_keys": 1, "busy_timeout": 5000, "query_only": queryOnly, "synchronous": 2} {
+	for name, want := range map[string]int{"foreign_keys": 1, "busy_timeout": 5000, "query_only": queryOnly, "synchronous": 1, "cache_size": -32000, "temp_store": 2} {
 		var got int
 		if err := conn.QueryRowContext(context.Background(), "PRAGMA "+name).Scan(&got); err != nil || got != want {
 			t.Fatalf("%s = %d, want %d: %v", name, got, want, err)
@@ -206,7 +206,7 @@ func TestSummaryKeepsLatestAndFailureDetails(t *testing.T) {
 		}
 		plan.WriteString(detail)
 	}
-	if err := rows.Err(); err != nil || !strings.Contains(plan.String(), "COVERING INDEX heartbeats_summary") {
+	if err := rows.Err(); err != nil || !strings.Contains(plan.String(), "COVERING INDEX heartbeats_cover") {
 		t.Fatalf("summary not covered by index: %s %v", plan.String(), err)
 	}
 }

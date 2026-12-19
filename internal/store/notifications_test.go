@@ -224,7 +224,7 @@ func TestNotificationMigrationPreservesVersionTwoData(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 模拟版本 2 的库，保留旧监控与系统设置再执行新增迁移。
-	for _, q := range []string{"DROP TABLE alert_states", "DROP TABLE notification_deliveries", "DROP TABLE notification_channels", "DROP INDEX heartbeats_summary", "ALTER TABLE monitors DROP COLUMN deleting", "DELETE FROM schema_version WHERE version>=3"} {
+	for _, q := range []string{"DROP TABLE alert_states", "DROP TABLE notification_deliveries", "DROP TABLE notification_channels", "DROP TABLE IF EXISTS heartbeat_rollups", "DROP INDEX IF EXISTS heartbeats_summary", "DROP INDEX IF EXISTS heartbeats_cover", "CREATE INDEX IF NOT EXISTS heartbeats_monitor_time ON heartbeats(monitor_id, time DESC, id DESC)", "ALTER TABLE monitors DROP COLUMN deleting", "DELETE FROM schema_version WHERE version>=3"} {
 		if _, err = s.DB.Exec(q); err != nil {
 			t.Fatal(err)
 		}

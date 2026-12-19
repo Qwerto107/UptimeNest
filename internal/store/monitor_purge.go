@@ -77,6 +77,10 @@ func (s *Store) purgeDeletedMonitors(ctx context.Context) error {
 				}
 			}
 		}
+		// 同步清理已删除监控的 5 分钟汇总桶，减少最终级联删除开销。
+		if _, err = s.DB.ExecContext(ctx, s.Q("DELETE FROM heartbeat_rollups WHERE monitor_id=?"), id); err != nil {
+			return err
+		}
 		// 确认历史已清空，避免最后一步触发大量级联删除。
 		query := `DELETE FROM monitors WHERE id=? AND deleting=1
 			AND NOT EXISTS(SELECT 1 FROM heartbeats WHERE monitor_id=monitors.id)
