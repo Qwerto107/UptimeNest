@@ -40,9 +40,8 @@ func run() error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	openCtx, openCancel := context.WithTimeout(ctx, 30*time.Second)
-	s, err := store.Open(openCtx, cfg.DBType, cfg.DSN, cfg.SecretKeyFile)
-	openCancel()
+	// 仅由内部连接探测施加短超时，避免大库首次结构迁移被固定启动超时中断。
+	s, err := store.Open(ctx, cfg.DBType, cfg.DSN, cfg.SecretKeyFile)
 	if err != nil {
 		return err
 	}

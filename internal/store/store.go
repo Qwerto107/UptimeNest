@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -87,7 +88,11 @@ func Open(ctx context.Context, dialect, dsn string, keyFiles ...string) (*Store,
 		db.SetConnMaxLifetime(30 * time.Minute)
 	}
 	s := &Store{DB: db, readDB: db, dialect: dialect, purgeWake: make(chan struct{}, 1)}
-	if err = db.PingContext(ctx); err == nil {
+	// 连接探测保持 30 秒超时，确保远端数据库不可达时快速失败；结构迁移沿用主上下文避免大库超时回滚。
+	pingCtx, pingCancel := context.WithTimeout(ctx, 30*time.Second)
+	err = db.PingContext(pingCtx)
+	pingCancel()
+	if err == nil {
 		err = s.migrate(ctx)
 	}
 	if err == nil {
@@ -118,7 +123,9 @@ func Open(ctx context.Context, dialect, dsn string, keyFiles ...string) (*Store,
 			// 适当放宽读连接上限，避免管理端大范围延迟查询占满公开读池。
 			s.readDB.SetMaxOpenConns(8)
 			s.readDB.SetMaxIdleConns(4)
-			err = s.readDB.PingContext(ctx)
+			readPingCtx, readPingCancel := context.WithTimeout(ctx, 30*time.Second)
+			err = s.readDB.PingContext(readPingCtx)
+			readPingCancel()
 		}
 		if err != nil {
 			s.Close()
@@ -251,14 +258,17 @@ func (s *Store) migratePerformance(ctx context.Context) error {
 	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM schema_version WHERE version=8)").Scan(&migrated); err != nil || migrated {
 		return err
 	}
+	start := time.Now()
+	slog.Info("正在执行数据库结构迁移", "version", 8)
 	coverIndex := "CREATE INDEX IF NOT EXISTS heartbeats_cover ON heartbeats(monitor_id, time DESC, id DESC, status, latency)"
 	if s.dialect == "postgres" {
 		coverIndex = "CREATE INDEX IF NOT EXISTS heartbeats_cover ON heartbeats(monitor_id, time DESC, id DESC) INCLUDE (status, latency)"
 	}
+	// 先删除被替代的旧索引释放空闲页，再建立新覆盖索引，减少大库磁盘与 WAL 膨胀。
 	queries := []string{
-		coverIndex,
 		"DROP INDEX IF EXISTS heartbeats_monitor_time",
 		"DROP INDEX IF EXISTS heartbeats_summary",
+		coverIndex,
 		"CREATE INDEX IF NOT EXISTS notification_active ON notification_deliveries(status, next_attempt, id) WHERE status IN ('pending','sending')",
 		`CREATE TABLE IF NOT EXISTS heartbeat_rollups (
 			monitor_id BIGINT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
@@ -277,7 +287,7 @@ func (s *Store) migratePerformance(ctx context.Context) error {
 			return err
 		}
 	}
-	// 回填最近 48 小时的 5 分钟汇总桶，保障升级后 24 小时统计立即可用。
+	// 按监控范围回填最近 48 小时的 5 分钟汇总桶，直接利用新建的覆盖索引避免回表。
 	backfillStart := time.Now().Add(-48 * time.Hour).UnixMilli()
 	backfillQuery := `INSERT INTO heartbeat_rollups(monitor_id, bucket_start, total_count, up_count, latency_sum, latency_count)
 		SELECT monitor_id, (time / 300000) * 300000,
@@ -286,7 +296,7 @@ func (s *Store) migratePerformance(ctx context.Context) error {
 			COALESCE(SUM(CASE WHEN status='up' THEN latency ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status='up' THEN 1 ELSE 0 END), 0)
 		FROM heartbeats
-		WHERE time>=?
+		WHERE monitor_id IN (SELECT id FROM monitors WHERE deleting=0) AND time>=?
 		GROUP BY monitor_id, (time / 300000) * 300000`
 	if _, err = tx.ExecContext(ctx, s.Q(backfillQuery), backfillStart); err != nil {
 		return err
@@ -294,7 +304,11 @@ func (s *Store) migratePerformance(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "INSERT INTO schema_version(version) VALUES(8)"); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	slog.Info("数据库结构迁移完成", "version", 8, "duration", time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 func encode(v any) string { b, _ := json.Marshal(v); return string(b) }
