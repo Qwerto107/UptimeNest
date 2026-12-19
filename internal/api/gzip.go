@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
 	"net/http"
@@ -12,9 +13,46 @@ const gzipMinSize = 1024
 
 var gzipWriterPool = sync.Pool{
 	New: func() any {
-		w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+		// 使用 BestSpeed 显著降低动态压缩 CPU 耗时，JSON 与静态资源压缩率依然接近默认级别。
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
 		return w
 	},
+}
+
+// acceptsGzip 判断请求是否接受 gzip 编码。
+func acceptsGzip(r *http.Request) bool {
+	return strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
+}
+
+// addVaryAcceptEncoding 确保 Vary 中包含 Accept-Encoding 且不重复追加。
+func addVaryAcceptEncoding(header http.Header) {
+	for _, value := range header.Values("Vary") {
+		for _, part := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	header.Add("Vary", "Accept-Encoding")
+}
+
+// gzipCompress 预压缩达到阈值的字节切片，用于缓存复用，避免重复压缩。
+func gzipCompress(data []byte) []byte {
+	if len(data) < gzipMinSize {
+		return nil
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(data) / 3)
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(&buf)
+	_, err := gz.Write(data)
+	closeErr := gz.Close()
+	gz.Reset(io.Discard)
+	gzipWriterPool.Put(gz)
+	if err != nil || closeErr != nil {
+		return nil
+	}
+	return buf.Bytes()
 }
 
 func shouldCompressContentType(contentType string) bool {
@@ -51,9 +89,13 @@ func (w *gzipResponseWriter) WriteHeader(status int) {
 	}
 	w.status = status
 	w.wroteHeader = true
-	// 无响应体或已编码的响应直接透传，不缓冲。
+	// 无响应体或已编码的响应直接透传，不缓冲；可压缩类型和 304 统一补充 Vary 头。
+	contentType := w.Header().Get("Content-Type")
+	if status == http.StatusNotModified || shouldCompressContentType(contentType) {
+		addVaryAcceptEncoding(w.Header())
+	}
 	if status < 200 || status == http.StatusNoContent || status == http.StatusNotModified ||
-		w.Header().Get("Content-Encoding") != "" || !shouldCompressContentType(w.Header().Get("Content-Type")) {
+		w.Header().Get("Content-Encoding") != "" || !shouldCompressContentType(contentType) {
 		w.decided = true
 		w.compress = false
 		w.ResponseWriter.WriteHeader(status)
@@ -70,12 +112,17 @@ func (w *gzipResponseWriter) Write(p []byte) (int, error) {
 		}
 		return w.ResponseWriter.Write(p)
 	}
-	w.buf = append(w.buf, p...)
-	if len(w.buf) >= gzipMinSize {
+	// 达到压缩阈值时直接流式写入本次切片，避免把大响应体整份拷贝到临时缓冲区。
+	if len(w.buf)+len(p) >= gzipMinSize {
 		if err := w.startGzip(); err != nil {
 			return 0, err
 		}
+		if w.compress {
+			return w.gz.Write(p)
+		}
+		return w.ResponseWriter.Write(p)
 	}
+	w.buf = append(w.buf, p...)
 	return len(p), nil
 }
 
@@ -94,7 +141,7 @@ func (w *gzipResponseWriter) startGzip() error {
 	w.compress = true
 	w.Header().Del("Content-Length")
 	w.Header().Set("Content-Encoding", "gzip")
-	w.Header().Add("Vary", "Accept-Encoding")
+	addVaryAcceptEncoding(w.Header())
 	w.ResponseWriter.WriteHeader(w.status)
 	gz := gzipWriterPool.Get().(*gzip.Writer)
 	gz.Reset(w.ResponseWriter)
@@ -117,6 +164,9 @@ func (w *gzipResponseWriter) Close() {
 	}
 	if !w.decided && w.wroteHeader {
 		w.decided = true
+		if shouldCompressContentType(w.Header().Get("Content-Type")) {
+			addVaryAcceptEncoding(w.Header())
+		}
 		w.ResponseWriter.WriteHeader(w.status)
 		if len(w.buf) > 0 {
 			_, _ = w.ResponseWriter.Write(w.buf)
@@ -131,7 +181,7 @@ func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
 
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead || r.Header.Get("Range") != "" || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		if r.Method == http.MethodHead || r.Header.Get("Range") != "" || !acceptsGzip(r) {
 			next.ServeHTTP(w, r)
 			return
 		}

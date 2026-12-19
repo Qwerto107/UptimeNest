@@ -14,7 +14,22 @@ func (a *Server) monitors(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	views := []model.MonitorView{}
+	views := make([]model.MonitorView, 0, len(items))
+	// 面板配置等轻量列表只需监控基础信息，传入 summary=0 跳过心跳汇总查询。
+	if r.URL.Query().Get("summary") == "0" {
+		for _, m := range items {
+			status := "unknown"
+			if !m.Enabled {
+				status = "paused"
+			}
+			views = append(views, model.MonitorView{
+				Monitor: monitorDisplay(m),
+				Summary: model.Summary{Status: status, Heartbeats: []model.Heartbeat{}},
+			})
+		}
+		writeJSON(w, 200, views)
+		return
+	}
 	count := heartbeatCount(r, 60)
 	summaries, err := a.store.Summaries(r.Context(), items, count)
 	if err != nil {

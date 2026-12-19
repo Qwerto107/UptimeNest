@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -26,9 +28,41 @@ import (
 )
 
 type cachedBootstrap struct {
-	ready   bool
-	version uint64
-	body    []byte
+	ready       bool
+	version     uint64
+	defaultSlug string
+	payload     []byte
+	body        []byte
+	gzBody      []byte
+	etag        string
+}
+
+type cachedIndexHTML struct {
+	ready    bool
+	embedded bool
+	size     int64
+	modTime  time.Time
+	baseETag string
+	version  uint64
+	body     []byte
+	gzBody   []byte
+	etag     string
+}
+
+type cachedStaticAsset struct {
+	embedded     bool
+	size         int64
+	modTime      time.Time
+	body         []byte
+	gzBody       []byte
+	etag         string
+	contentType  string
+	cacheControl string
+}
+
+type cachedDiskETag struct {
+	size    int64
+	modTime time.Time
 	etag    string
 }
 
@@ -39,24 +73,51 @@ type cachedTrustedProxies struct {
 }
 
 type Server struct {
-	store          *store.Store
-	engine         *monitor.Engine
-	config         config.Config
-	setupMu        sync.Mutex
-	authRequests   *ipLimits
-	authFailures   *ipLimits
-	publicRequests *ipLimits
-	bcryptSlots    chan struct{}
-	publicCache    *panelCache
-	bootstrapMu    sync.RWMutex
-	bootstrapCache cachedBootstrap
-	proxyMu        sync.RWMutex
-	proxyCache     cachedTrustedProxies
-	staticETags    sync.Map
+	store           *store.Store
+	engine          *monitor.Engine
+	config          config.Config
+	embeddedFiles   fs.FS
+	setupMu         sync.Mutex
+	authRequests    *ipLimits
+	authFailures    *ipLimits
+	publicRequests  *ipLimits
+	bcryptSlots     chan struct{}
+	publicCache     *panelCache
+	bootstrapMu     sync.RWMutex
+	bootstrapLoadMu sync.Mutex
+	bootstrapCache  cachedBootstrap
+	indexMu         sync.RWMutex
+	indexCache      cachedIndexHTML
+	staticMu        sync.RWMutex
+	staticAssets    map[string]cachedStaticAsset
+	diskETagMu      sync.RWMutex
+	diskETags       map[string]cachedDiskETag
+	proxyMu         sync.RWMutex
+	proxyCache      cachedTrustedProxies
+	staticETags     sync.Map
 }
 
 func New(s *store.Store, engine *monitor.Engine, cfg config.Config) http.Handler {
-	a := &Server{store: s, engine: engine, config: cfg, authRequests: newIPLimits(), authFailures: newIPLimits(), publicRequests: newIPLimits(), bcryptSlots: make(chan struct{}, 2), publicCache: newPanelCache()}
+	_, handler := NewServer(s, engine, cfg)
+	return handler
+}
+
+// NewServer 返回服务端实例及 HTTP 处理器，便于主程序按生命周期预热缓存。
+func NewServer(s *store.Store, engine *monitor.Engine, cfg config.Config) (*Server, http.Handler) {
+	// 启动时只初始化一次内嵌子文件系统，避免每个静态请求重复调用 fs.Sub。
+	a := &Server{
+		store:          s,
+		engine:         engine,
+		config:         cfg,
+		embeddedFiles:  webui.Files(),
+		authRequests:   newIPLimits(),
+		authFailures:   newIPLimits(),
+		publicRequests: newIPLimits(),
+		bcryptSlots:    make(chan struct{}, 2),
+		publicCache:    newPanelCache(),
+		staticAssets:   map[string]cachedStaticAsset{},
+		diskETags:      map[string]cachedDiskETag{},
+	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /api/public/bootstrap", a.public(a.bootstrap))
 	mux.Handle("GET /api/public/panels/{slug}", a.public(a.publicPanel))
@@ -100,7 +161,8 @@ func New(s *store.Store, engine *monitor.Engine, cfg config.Config) http.Handler
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		if err := s.DB.PingContext(ctx); err != nil {
+		// 健康检查使用读池，避免在 SQLite 写入高峰期排队导致误判不可用。
+		if err := s.ReadDB().PingContext(ctx); err != nil {
 			writeError(w, 503, "数据库暂不可用")
 			return
 		}
@@ -116,7 +178,7 @@ func New(s *store.Store, engine *monitor.Engine, cfg config.Config) http.Handler
 		}
 		a.static(w, r)
 	})
-	return a.middleware(gzipMiddleware(mux))
+	return a, a.middleware(gzipMiddleware(mux))
 }
 
 // middleware 禁止跨源写入，限制请求体并统一安全响应头。
@@ -164,7 +226,7 @@ func (a *Server) middleware(next http.Handler) http.Handler {
 }
 
 func (a *Server) static(w http.ResponseWriter, r *http.Request) {
-	files := webui.Files()
+	files := a.embeddedFiles
 	embedded := a.config.WebDir == "" && files != nil
 	if a.config.WebDir != "" {
 		files = os.DirFS(a.config.WebDir)
@@ -187,6 +249,17 @@ func (a *Server) static(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if name == "index.html" && r.Header.Get("Range") == "" {
+		if a.serveIndexHTML(w, r, files, name, info, embedded) {
+			return
+		}
+	}
+	cacheControl := staticCacheControl(name)
+	if r.Header.Get("Range") == "" && info.Size() <= 4<<20 {
+		if a.serveCachedStatic(w, r, files, name, info, embedded, cacheControl) {
+			return
+		}
+	}
 	file, err := files.Open(name)
 	if err != nil {
 		http.Error(w, "静态资源暂不可用", 503)
@@ -198,39 +271,179 @@ func (a *Server) static(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "静态资源暂不可用", 503)
 		return
 	}
-	etag := responseETag([]byte(name))
+	var etag string
 	if hashedAsset.MatchString(name) {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		etag = responseETag([]byte(name))
 	} else {
-		w.Header().Set("Cache-Control", "no-cache")
-		if embedded {
-			if cached, ok := a.staticETags.Load(name); ok {
-				etag = cached.(string)
-			} else {
-				etag, err = contentETag(content)
-				if err == nil {
-					_, err = content.Seek(0, io.SeekStart)
-				}
-				if err != nil {
-					http.Error(w, "静态资源暂不可用", 503)
-					return
-				}
-				a.staticETags.Store(name, etag)
-			}
-		} else {
-			etag, err = contentETag(content)
-			if err == nil {
-				_, err = content.Seek(0, io.SeekStart)
-			}
-			if err != nil {
-				http.Error(w, "静态资源暂不可用", 503)
-				return
-			}
+		etag, err = a.staticContentETag(name, info, content, embedded)
+		if err != nil {
+			http.Error(w, "静态资源暂不可用", 503)
+			return
 		}
 	}
-	// 保留流式传输，避免缓存头改动导致大文件整份读入内存。
+	// 保留流式传输，避免缓存头改动导致大文件或 Range 请求整份读入内存。
+	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("ETag", etag)
 	http.ServeContent(w, r, path.Base(name), info.ModTime(), content)
+}
+
+func staticCacheControl(name string) string {
+	if hashedAsset.MatchString(name) {
+		return "public, max-age=31536000, immutable"
+	}
+	if isFontAsset(name) {
+		return "public, max-age=2592000"
+	}
+	return "no-cache"
+}
+
+// serveIndexHTML 为 SPA 首页内联引导配置 JSON，消除首屏对 /api/public/bootstrap 的串行往返。
+func (a *Server) serveIndexHTML(w http.ResponseWriter, r *http.Request, files fs.FS, name string, info fs.FileInfo, embedded bool) bool {
+	boot, err := a.bootstrapData(r.Context())
+	if err != nil {
+		return false
+	}
+	a.indexMu.RLock()
+	if a.indexCache.ready && a.indexCache.version == boot.version && a.indexCache.embedded == embedded &&
+		(embedded || (a.indexCache.size == info.Size() && a.indexCache.modTime.Equal(info.ModTime()))) {
+		cached := a.indexCache
+		a.indexMu.RUnlock()
+		writeCachedBytes(w, r, "text/html; charset=utf-8", "no-cache", cached.body, cached.gzBody, cached.etag)
+		return true
+	}
+	a.indexMu.RUnlock()
+
+	raw, err := fs.ReadFile(files, name)
+	if err != nil {
+		return false
+	}
+	baseETag := responseETag(raw)
+	rendered := injectBootstrapHTML(raw, boot.payload)
+	etag := responseETag(rendered)
+	gzBody := gzipCompress(rendered)
+	cached := cachedIndexHTML{
+		ready:    true,
+		embedded: embedded,
+		size:     info.Size(),
+		modTime:  info.ModTime(),
+		baseETag: baseETag,
+		version:  boot.version,
+		body:     rendered,
+		gzBody:   gzBody,
+		etag:     etag,
+	}
+	if a.store.PublicVersion() == boot.version {
+		a.indexMu.Lock()
+		a.indexCache = cached
+		a.indexMu.Unlock()
+	}
+	writeCachedBytes(w, r, "text/html; charset=utf-8", "no-cache", cached.body, cached.gzBody, cached.etag)
+	return true
+}
+
+func injectBootstrapHTML(htmlBytes, payload []byte) []byte {
+	tag := make([]byte, 0, len(payload)+72)
+	tag = append(tag, `<script id="uptimenest-bootstrap" type="application/json">`...)
+	tag = append(tag, safeInlineJSON(payload)...)
+	tag = append(tag, `</script>`...)
+	idx := bytes.Index(htmlBytes, []byte("</head>"))
+	if idx < 0 {
+		idx = bytes.Index(bytes.ToLower(htmlBytes), []byte("</head>"))
+	}
+	if idx < 0 {
+		return htmlBytes
+	}
+	out := make([]byte, 0, len(htmlBytes)+len(tag))
+	out = append(out, htmlBytes[:idx]...)
+	out = append(out, tag...)
+	out = append(out, htmlBytes[idx:]...)
+	return out
+}
+
+// serveCachedStatic 缓存中小型静态资源及其预压缩字节，避免每次请求重读磁盘和动态压缩。
+func (a *Server) serveCachedStatic(w http.ResponseWriter, r *http.Request, files fs.FS, name string, info fs.FileInfo, embedded bool, cacheControl string) bool {
+	a.staticMu.RLock()
+	cached, ok := a.staticAssets[name]
+	a.staticMu.RUnlock()
+	if ok && cached.embedded == embedded && (embedded || (cached.size == info.Size() && cached.modTime.Equal(info.ModTime()))) {
+		writeCachedBytes(w, r, cached.contentType, cached.cacheControl, cached.body, cached.gzBody, cached.etag)
+		return true
+	}
+
+	body, err := fs.ReadFile(files, name)
+	if err != nil {
+		return false
+	}
+	contentType := mime.TypeByExtension(path.Ext(name))
+	if contentType == "" {
+		contentType = http.DetectContentType(body)
+	}
+	var etag string
+	if hashedAsset.MatchString(name) {
+		etag = responseETag([]byte(name))
+	} else {
+		etag = responseETag(body)
+	}
+	var gzBody []byte
+	if shouldCompressContentType(contentType) {
+		gzBody = gzipCompress(body)
+	}
+	asset := cachedStaticAsset{
+		embedded:     embedded,
+		size:         info.Size(),
+		modTime:      info.ModTime(),
+		body:         body,
+		gzBody:       gzBody,
+		etag:         etag,
+		contentType:  contentType,
+		cacheControl: cacheControl,
+	}
+	a.staticMu.Lock()
+	if len(a.staticAssets) >= 128 {
+		clear(a.staticAssets)
+	}
+	a.staticAssets[name] = asset
+	a.staticMu.Unlock()
+	writeCachedBytes(w, r, asset.contentType, asset.cacheControl, asset.body, asset.gzBody, asset.etag)
+	return true
+}
+
+func (a *Server) staticContentETag(name string, info fs.FileInfo, content io.ReadSeeker, embedded bool) (string, error) {
+	if embedded {
+		if cached, ok := a.staticETags.Load(name); ok {
+			return cached.(string), nil
+		}
+		etag, err := contentETag(content)
+		if err == nil {
+			_, err = content.Seek(0, io.SeekStart)
+		}
+		if err != nil {
+			return "", err
+		}
+		a.staticETags.Store(name, etag)
+		return etag, nil
+	}
+	// 磁盘文件按大小与修改时间复用 ETag，避免每次请求整文件做 SHA-256。
+	a.diskETagMu.RLock()
+	cached, ok := a.diskETags[name]
+	a.diskETagMu.RUnlock()
+	if ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+		return cached.etag, nil
+	}
+	etag, err := contentETag(content)
+	if err == nil {
+		_, err = content.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		return "", err
+	}
+	a.diskETagMu.Lock()
+	if len(a.diskETags) >= 128 {
+		clear(a.diskETags)
+	}
+	a.diskETags[name] = cachedDiskETag{size: info.Size(), modTime: info.ModTime(), etag: etag}
+	a.diskETagMu.Unlock()
+	return etag, nil
 }
 
 func decode(w http.ResponseWriter, r *http.Request, value any) bool {

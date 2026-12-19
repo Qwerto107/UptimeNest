@@ -67,7 +67,11 @@ func run() error {
 	go func() { defer close(cleanupDone); monitor.RunCleanup(ctx, s) }()
 	purgeDone := make(chan struct{})
 	go func() { defer close(purgeDone); s.RunMonitorPurge(ctx) }()
-	server := &http.Server{Addr: cfg.Address, Handler: api.New(s, engine, cfg), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	apiServer, handler := api.NewServer(s, engine, cfg)
+	// 启动后异步预热引导配置与默认状态面板，降低首屏访客冷启动耗时。
+	warmDone := make(chan struct{})
+	go func() { defer close(warmDone); apiServer.WarmDefaultPanel(ctx) }()
+	server := &http.Server{Addr: cfg.Address, Handler: handler, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	done := make(chan error, 1)
 	go func() {
 		slog.Info("UptimeNest 已启动", "address", cfg.Address, "database", cfg.DBType)
@@ -87,6 +91,7 @@ func run() error {
 		slog.Error("关闭 HTTP 服务失败", "error", shutdownErr)
 	}
 	engine.Wait()
+	<-warmDone
 	<-cleanupDone
 	<-purgeDone
 	return err

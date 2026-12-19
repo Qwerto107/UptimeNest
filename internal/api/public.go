@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,32 +10,43 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Qwerto107/UptimeNest/internal/model"
 	"github.com/Qwerto107/UptimeNest/internal/store"
 )
 
-// bootstrap 只返回访客路由与展示所需配置，不暴露 UA、账户或数据库信息。
-func (a *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
+// bootstrapData 读取并缓存访客引导配置，同时供接口响应与首页内联注入复用。
+func (a *Server) bootstrapData(ctx context.Context) (cachedBootstrap, error) {
 	version := a.store.PublicVersion()
 	a.bootstrapMu.RLock()
 	if a.bootstrapCache.ready && a.bootstrapCache.version == version {
-		body, etag := a.bootstrapCache.body, a.bootstrapCache.etag
+		cached := a.bootstrapCache
 		a.bootstrapMu.RUnlock()
-		writePublicResponseWithETag(w, r, body, etag)
-		return
+		return cached, nil
 	}
 	a.bootstrapMu.RUnlock()
 
-	v, err := a.store.Settings(r.Context())
-	if err != nil {
-		fail(w, err)
-		return
+	// 未命中时串行重建，避免版本变更瞬间多个并发请求重复查询配置和面板列表。
+	a.bootstrapLoadMu.Lock()
+	defer a.bootstrapLoadMu.Unlock()
+
+	version = a.store.PublicVersion()
+	a.bootstrapMu.RLock()
+	if a.bootstrapCache.ready && a.bootstrapCache.version == version {
+		cached := a.bootstrapCache
+		a.bootstrapMu.RUnlock()
+		return cached, nil
 	}
-	panels, err := a.store.Panels(r.Context())
+	a.bootstrapMu.RUnlock()
+
+	v, err := a.store.Settings(ctx)
 	if err != nil {
-		fail(w, err)
-		return
+		return cachedBootstrap{}, err
+	}
+	panels, err := a.store.Panels(ctx)
+	if err != nil {
+		return cachedBootstrap{}, err
 	}
 	type item struct {
 		Name string `json:"name"`
@@ -48,22 +60,57 @@ func (a *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 			defaultSlug = p.Slug
 		}
 	}
-	payload, err := json.Marshal(map[string]any{"siteName": v.SiteName, "timezone": v.Timezone, "language": v.Language, "entryPage": v.EntryPage, "statusPageView": v.StatusPageView, "showGitHub": v.ShowGitHub, "defaultPanel": defaultSlug, "panels": items, "tlsLatencyWarningMs": v.TLSLatencyWarningMS, "certExpiryWarningDays": v.CertExpiryWarningDays})
+	payload, err := json.Marshal(map[string]any{
+		"siteName":              v.SiteName,
+		"timezone":              v.Timezone,
+		"language":              v.Language,
+		"entryPage":             v.EntryPage,
+		"statusPageView":        v.StatusPageView,
+		"showGitHub":            v.ShowGitHub,
+		"defaultPanel":          defaultSlug,
+		"panels":                items,
+		"tlsLatencyWarningMs":   v.TLSLatencyWarningMS,
+		"certExpiryWarningDays": v.CertExpiryWarningDays,
+	})
+	if err != nil {
+		return cachedBootstrap{}, err
+	}
+	body := make([]byte, len(payload)+1)
+	copy(body, payload)
+	body[len(payload)] = '\n'
+	cached := cachedBootstrap{
+		ready:       true,
+		version:     version,
+		defaultSlug: defaultSlug,
+		payload:     payload,
+		body:        body,
+		gzBody:      gzipCompress(body),
+		etag:        responseETag(body),
+	}
+	// 仅在版本未变化时写入缓存，避免将旧快照覆盖到新版本上。
+	if a.store.PublicVersion() == version {
+		a.bootstrapMu.Lock()
+		a.bootstrapCache = cached
+		a.bootstrapMu.Unlock()
+	}
+	return cached, nil
+}
+
+// safeInlineJSON 转义可能破坏内联 script JSON 数据块的分隔字符；Go json.Marshal 已转义 <、>、&。
+func safeInlineJSON(payload []byte) []byte {
+	safe := bytes.ReplaceAll(payload, []byte("\u2028"), []byte(`\u2028`))
+	safe = bytes.ReplaceAll(safe, []byte("\u2029"), []byte(`\u2029`))
+	return safe
+}
+
+// bootstrap 只返回访客路由与展示所需配置，不暴露 UA、账户或数据库信息。
+func (a *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
+	cached, err := a.bootstrapData(r.Context())
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	body := append(payload, '\n')
-	etag := responseETag(body)
-	// 仅在版本未变化时写入缓存，避免将旧快照覆盖到新版本上。
-	if a.store.PublicVersion() == version {
-		a.bootstrapMu.Lock()
-		if !a.bootstrapCache.ready || a.bootstrapCache.version != version {
-			a.bootstrapCache = cachedBootstrap{ready: true, version: version, body: body, etag: etag}
-		}
-		a.bootstrapMu.Unlock()
-	}
-	writePublicResponseWithETag(w, r, body, etag)
+	writePublicBytesWithETag(w, r, cached.body, cached.gzBody, cached.etag)
 }
 
 // publicHeartbeatPoint 保留曲线所需的轻量数据，仅为可识别的故障补充脱敏分类。
@@ -132,6 +179,27 @@ type publicMonitor struct {
 	Summary               publicSummary `json:"summary"`
 }
 
+// WarmDefaultPanel 在后台预热引导配置与默认面板，减少首次访问等待。
+func (a *Server) WarmDefaultPanel(ctx context.Context) {
+	boot, err := a.bootstrapData(ctx)
+	if err != nil || boot.defaultSlug == "" {
+		return
+	}
+	const defaultWarmBucket = 160
+	key := panelCacheKey{slug: boot.defaultSlug, count: defaultWarmBucket, version: boot.version}
+	panel, err := a.publicCache.warm(ctx, key, func(loadCtx context.Context, bucket int) (*cachedPanel, error) {
+		value, err := a.publicPanelData(loadCtx, boot.defaultSlug, bucket)
+		if err != nil {
+			return nil, err
+		}
+		return newCachedPanel(bucket, value), nil
+	})
+	if err != nil || panel == nil {
+		return
+	}
+	_, _, _, _ = panel.response(defaultWarmBucket)
+}
+
 // publicPanel 使用白名单结构，仅公开允许展示的主机地址，不返回完整目标及内部错误消息。
 func (a *Server) publicPanel(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
@@ -141,17 +209,12 @@ func (a *Server) publicPanel(w http.ResponseWriter, r *http.Request) {
 	}
 	count := heartbeatCount(r, 90)
 	key := panelCacheKey{slug: slug, count: publicHeartbeatBucket(count), version: a.store.PublicVersion()}
-	panel, err := a.publicCache.get(r.Context(), key, func(ctx context.Context) (*cachedPanel, error) {
-		value, err := a.publicPanelData(ctx, slug, key.count)
+	panel, err := a.publicCache.get(r.Context(), key, func(ctx context.Context, bucket int) (*cachedPanel, error) {
+		value, err := a.publicPanelData(ctx, slug, bucket)
 		if err != nil {
 			return nil, err
 		}
-		data, err := json.Marshal(value)
-		if err != nil {
-			return nil, err
-		}
-		body := append(data, '\n')
-		return &cachedPanel{body: body, etag: responseETag(body), value: value}, nil
+		return newCachedPanel(bucket, value), nil
 	})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, 404, "状态面板不存在")
@@ -167,12 +230,12 @@ func (a *Server) publicPanel(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	body, etag, err := panel.response(count, key.count)
+	body, gzBody, etag, err := panel.response(count)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writePublicResponseWithETag(w, r, body, etag)
+	writePublicBytesWithETag(w, r, body, gzBody, etag)
 }
 
 type publicPanelInfo struct {
@@ -189,31 +252,73 @@ type publicPanelResponse struct {
 	Timezone string             `json:"timezone"`
 }
 
-type cachedPanel struct {
-	body  []byte
-	etag  string
-	value *publicPanelResponse
+type serializedResponse struct {
+	body   []byte
+	gzBody []byte
+	etag   string
 }
 
-func (p *cachedPanel) response(count, bucket int) ([]byte, string, error) {
-	if count == bucket {
-		return p.body, p.etag, nil
+type cachedPanel struct {
+	bucket   int
+	value    *publicPanelResponse
+	estBytes int
+	mu       sync.RWMutex
+	variants map[int]serializedResponse
+}
+
+func newCachedPanel(bucket int, value *publicPanelResponse) *cachedPanel {
+	// 按监控数与条数估算占用内存，避免在无人请求该分桶时提前序列化。
+	estBytes := 1024 + len(value.Monitors)*(512+bucket*64)
+	return &cachedPanel{
+		bucket:   bucket,
+		value:    value,
+		estBytes: estBytes,
+		variants: map[int]serializedResponse{},
 	}
-	// 复制切片头后裁剪，不修改共享缓存；任意条数只增加序列化成本。
-	value := *p.value
-	value.Monitors = append([]publicMonitor{}, p.value.Monitors...)
-	for i := range value.Monitors {
-		points := value.Monitors[i].Summary.Heartbeats
-		if len(points) > count {
-			value.Monitors[i].Summary.Heartbeats = points[len(points)-count:]
+}
+
+func (p *cachedPanel) response(count int) ([]byte, []byte, string, error) {
+	p.mu.RLock()
+	if cached, ok := p.variants[count]; ok {
+		p.mu.RUnlock()
+		return cached.body, cached.gzBody, cached.etag, nil
+	}
+	p.mu.RUnlock()
+
+	// 按需裁剪心跳切片，不修改共享缓存结构；同一条数结果复用序列化、ETag 与预压缩字节。
+	target := p.value
+	if count < p.bucket {
+		copied := *p.value
+		copied.Monitors = append([]publicMonitor(nil), p.value.Monitors...)
+		for i := range copied.Monitors {
+			points := copied.Monitors[i].Summary.Heartbeats
+			if len(points) > count {
+				copied.Monitors[i].Summary.Heartbeats = points[len(points)-count:]
+			}
 		}
+		target = &copied
 	}
-	data, err := json.Marshal(value)
+	data, err := json.Marshal(target)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
 	body := append(data, '\n')
-	return body, responseETag(body), nil
+	variant := serializedResponse{
+		body:   body,
+		gzBody: gzipCompress(body),
+		etag:   responseETag(body),
+	}
+	p.mu.Lock()
+	if existing, ok := p.variants[count]; ok {
+		p.mu.Unlock()
+		return existing.body, existing.gzBody, existing.etag, nil
+	}
+	// 限制单个缓存项最多保存 8 个条数变体，防止任意 heartbeatCount 参数撑爆内存。
+	if len(p.variants) < 8 {
+		p.variants[count] = variant
+	}
+	p.mu.Unlock()
+	return variant.body, variant.gzBody, variant.etag, nil
 }
 
 func (a *Server) publicPanelData(ctx context.Context, slug string, count int) (*publicPanelResponse, error) {
