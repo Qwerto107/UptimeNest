@@ -6,6 +6,8 @@
 
 ## 未发布
 
+## v0.6.7 · 2026-12-19
+
 - 数据库结构升级为版本 8：合并心跳索引为单一覆盖索引 `heartbeats_cover`，新增待发通知部分索引 `notification_active` 与 5 分钟汇总表 `heartbeat_rollups`（升级时回填近 48 小时数据，近 24 小时统计优先读取汇总表）。SQLite 读池上限提高至 8，改用 `synchronous=NORMAL`，并配置 32 MiB 缓存、`temp_store=MEMORY`、64 MiB `journal_size_limit` 与 `PRAGMA optimize`。
 - 通知认领与告警定时检查先通过只读连接池预检，队列空闲或状态未变化时不再占用 SQLite 写锁。多监控同时启动时在最长 60 秒窗口内分散首次探测，启动后的自动历史清理延后 30 秒执行；管理端监控列表支持 `?summary=0`，面板编辑等场景可跳过心跳汇总查询。
 - 公开面板缓存改为 10 秒软刷新、60 秒过期的异步刷新策略（SWR），启动时异步预热默认面板，支持同面板大档位内存复用并直接返回预压缩 gzip 响应；公开接口返回 `Cache-Control: no-cache` 和 `Vary: Accept-Encoding`，`/api/health` 改用只读连接池检查数据库。

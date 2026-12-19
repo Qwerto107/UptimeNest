@@ -6,6 +6,8 @@
 
 ## Unreleased
 
+## v0.6.7 · 2026-12-19
+
 - Upgrade the database schema to version 8: consolidate heartbeat indexes into a single covering index (`heartbeats_cover`), add a partial index for active notification deliveries (`notification_active`), and create a 5-minute rollup table (`heartbeat_rollups`, backfilled for the last 48 hours on migration and used by 24-hour summaries). Raise the SQLite read pool limit to 8, switch to `synchronous=NORMAL`, configure a 32 MiB cache, `temp_store=MEMORY`, a 64 MiB `journal_size_limit`, and run `PRAGMA optimize`.
 - Pre-check notification claiming and alert timer evaluation against the read pool so idle queues and unchanged states do not acquire the SQLite write lock. Spread initial checks across up to 60 seconds when starting multiple monitors, delay the first startup history cleanup by 30 seconds, and add `?summary=0` to the admin monitor list endpoint so lightweight views such as the panel editor can skip heartbeat summary queries.
 - Switch the public panel cache to stale-while-revalidate (10s soft refresh, 60s hard expiry), pre-warm the default panel asynchronously on startup, reuse larger cached buckets in memory for smaller requests on the same panel version, and serve pre-compressed gzip responses directly. Public endpoints now return `Cache-Control: no-cache` and `Vary: Accept-Encoding`, and `/api/health` checks the database through the read pool.
